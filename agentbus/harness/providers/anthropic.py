@@ -2,7 +2,15 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
-from agentbus.harness.providers import Chunk, SystemPrompt, ToolSchema
+from agentbus.harness.providers import (
+    Chunk,
+    SystemPrompt,
+    ToolSchema,
+    parse_tool_arguments,
+)
+
+# Includes thinking, which current models always do; 1024 cut replies short.
+DEFAULT_MAX_TOKENS = 8192
 
 
 class AnthropicProvider:
@@ -35,7 +43,10 @@ class AnthropicProvider:
           - assistant tool calls  → content blocks of type "tool_use"
           - tool results          → role "user" with content blocks of type "tool_result"
                                     (consecutive results are grouped into one user message)
+          - thinking blocks       → returned unmodified for the tool loop in progress;
+                                    turns before the latest user message omit them
         """
+        latest_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=-1)
         result: list[dict] = []
         i = 0
         while i < len(messages):
@@ -60,7 +71,9 @@ class AnthropicProvider:
             elif role == "assistant":
                 content = msg.get("content", "")
                 tool_calls = msg.get("tool_calls") or []
-                if tool_calls:
+                if msg.get("provider_blocks") and i > latest_user:
+                    result.append({"role": "assistant", "content": msg["provider_blocks"]})
+                elif tool_calls:
                     blocks: list[dict] = []
                     if content:
                         blocks.append({"type": "text", "text": content})
@@ -88,7 +101,7 @@ class AnthropicProvider:
         self,
         messages: list[Any],
         tools: list[ToolSchema],
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         stop: list[str] | None = None,
         signal: Any | None = None,
@@ -101,59 +114,64 @@ class AnthropicProvider:
             ) from exc
 
         client = anthropic.AsyncAnthropic(api_key=self.api_key)
-        system = self.system_prompt.render() if self.system_prompt else None
         formatted = self._format_messages(messages)
-        stream = await client.messages.create(
-            model=self.model,
-            system=system,
-            messages=formatted,
-            max_tokens=max_tokens or 1024,
-            temperature=temperature,
-            stop_sequences=stop,
-            tools=[
+        # Options left unset are omitted: current models reject sampling parameters.
+        options: dict[str, Any] = {}
+        if self.system_prompt:
+            options["system"] = self.system_prompt.render()
+        if temperature is not None:
+            options["temperature"] = temperature
+        if stop:
+            options["stop_sequences"] = stop
+        if tools:
+            options["tools"] = [
                 {
                     "name": tool.name,
                     "description": tool.description,
                     "input_schema": tool.input_schema,
                 }
                 for tool in tools
-            ],
+            ]
+        stream = await client.messages.create(
+            model=self.model,
+            messages=formatted,
+            max_tokens=max_tokens or DEFAULT_MAX_TOKENS,
             stream=True,
+            **options,
         )
 
-        # Track in-progress tool_use blocks by content block index.
-        # Anthropic streams tool calls as:
-        #   content_block_start  → id, name (input is {})
-        #   content_block_delta  → input_json_delta fragments
+        # Rebuild each content block from its stream:
+        #   content_block_start  → the block's fixed fields (tool input is {})
+        #   content_block_delta  → text, thinking, signature or input fragments
         #   content_block_stop   → signals the block is complete
-        tool_blocks: dict[int, dict] = {}
+        blocks: dict[int, dict[str, Any]] = {}
+        tool_json: dict[int, str] = {}
 
         async with stream as events:
             async for event in events:
                 if event.type == "content_block_start":
-                    block = getattr(event, "content_block", None)
-                    if getattr(block, "type", None) == "tool_use":
-                        tool_blocks[event.index] = {
-                            "id": block.id,
-                            "name": block.name,
-                            "json_parts": [],
-                        }
+                    blocks[event.index] = event.content_block.to_dict()
                 elif event.type == "content_block_delta":
-                    delta = event.delta
-                    if getattr(delta, "type", None) == "text_delta" and getattr(
-                        delta, "text", None
-                    ):
+                    delta, block = event.delta, blocks[event.index]
+                    if delta.type == "text_delta":
+                        block["text"] += delta.text
                         yield Chunk(text=delta.text)
-                    elif (
-                        getattr(delta, "type", None) == "input_json_delta"
-                        and event.index in tool_blocks
-                    ):
-                        tool_blocks[event.index]["json_parts"].append(delta.partial_json)
+                    elif delta.type == "thinking_delta":
+                        block["thinking"] += delta.thinking
+                    elif delta.type == "signature_delta":
+                        block["signature"] = delta.signature
+                    elif delta.type == "input_json_delta":
+                        tool_json[event.index] = tool_json.get(event.index, "") + delta.partial_json
                 elif event.type == "content_block_stop":
-                    tb = tool_blocks.pop(event.index, None)
-                    if tb is not None:
-                        yield Chunk(
-                            tool_call_id=tb["id"],
-                            tool_name=tb["name"],
-                            tool_arguments="".join(tb["json_parts"]),
+                    block = blocks[event.index]
+                    if block["type"] == "tool_use":
+                        call = Chunk(
+                            tool_call_id=block["id"],
+                            tool_name=block["name"],
+                            tool_arguments=tool_json.get(event.index, ""),
                         )
+                        block["input"] = parse_tool_arguments(call.tool_arguments)
+                        yield call
+
+        if any(b["type"] in ("thinking", "redacted_thinking") for b in blocks.values()):
+            yield Chunk(provider_blocks=[blocks[i] for i in sorted(blocks)])

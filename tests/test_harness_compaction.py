@@ -1,4 +1,10 @@
-from agentbus.harness.compaction import MAX_CONSECUTIVE_COMPACT_FAILURES, AutoCompact, MicroCompact
+from agentbus.harness.compaction import (
+    MAX_CONSECUTIVE_COMPACT_FAILURES,
+    MAX_TOOL_OUTPUT_TOKENS,
+    AutoCompact,
+    MicroCompact,
+    estimate_tokens,
+)
 from agentbus.schemas.harness import ConversationTurn
 
 
@@ -31,3 +37,23 @@ async def test_autocompact_circuit_breaker_stops_after_three_failures():
 
     assert calls == MAX_CONSECUTIVE_COMPACT_FAILURES
     assert compact.breaker.is_open
+
+
+async def test_microcompact_keeps_start_and_end_within_budget():
+    compact = MicroCompact()
+    output = "START" + "x" * 100_000 + "END"
+    [turn] = await compact.compact([ConversationTurn(role="tool_result", content=output)])
+
+    assert turn.content.startswith("START")
+    assert turn.content.endswith("END")
+    assert 0.9 * MAX_TOOL_OUTPUT_TOKENS < estimate_tokens(turn.content) <= MAX_TOOL_OUTPUT_TOKENS
+    assert await compact.compact([turn]) == [turn]  # already within budget
+
+
+async def test_autocompact_drops_provider_blocks_bound_to_the_old_history():
+    async def summarize(messages):
+        return "summary"
+
+    turn = ConversationTurn(role="assistant", content="", provider_blocks=[{"type": "thinking"}])
+    result = await AutoCompact(summarize).compact([turn])
+    assert result.messages[-1].provider_blocks is None

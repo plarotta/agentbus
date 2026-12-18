@@ -1,38 +1,37 @@
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+from uuid import uuid4
 
 from agentbus.harness.providers import Chunk, ToolSchema
 
 
-def _format_messages_openai(messages: list[dict]) -> list[dict]:
-    """Convert generic harness dicts to OpenAI-compatible format (used by Ollama)."""
+def _format_messages(messages: list[dict]) -> list[dict]:
+    """Convert generic harness dicts to Ollama's chat format.
+
+    Unlike OpenAI's, tool-call arguments are an object rather than a JSON
+    string, and a result names its tool rather than its call id.
+    """
     result: list[dict] = []
+    tool_names: dict[str, str] = {}
     for msg in messages:
         role = msg["role"]
         content = msg.get("content", "")
         tool_calls = msg.get("tool_calls") or []
-        tool_call_id = msg.get("tool_call_id")
 
         if role == "tool_result":
-            result.append({"role": "tool", "tool_call_id": tool_call_id or "", "content": content})
+            name = tool_names.get(msg.get("tool_call_id") or "", "")
+            result.append({"role": "tool", "tool_name": name, "content": content})
         elif role == "assistant" and tool_calls:
+            tool_names |= {tc["id"]: tc["name"] for tc in tool_calls}
             result.append(
                 {
                     "role": "assistant",
-                    "content": content or None,
+                    "content": content,
                     "tool_calls": [
                         {
-                            "id": tc["id"],
                             "type": "function",
-                            "function": {
-                                "name": tc["name"],
-                                "arguments": (
-                                    json.dumps(tc["arguments"])
-                                    if isinstance(tc["arguments"], dict)
-                                    else tc["arguments"]
-                                ),
-                            },
+                            "function": {"name": tc["name"], "arguments": tc["arguments"]},
                         }
                         for tc in tool_calls
                     ],
@@ -72,7 +71,7 @@ class OllamaProvider:
         self,
         messages: list[Any],
         tools: list[ToolSchema],
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         stop: list[str] | None = None,
         signal: Any | None = None,
@@ -84,17 +83,30 @@ class OllamaProvider:
                 "OllamaProvider requires the optional 'ollama' extra (httpx)"
             ) from exc
 
+        options: dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = temperature
+        if max_tokens is not None:
+            options["num_predict"] = max_tokens
+        if stop:
+            options["stop"] = stop
         payload = {
             "model": self.model,
-            "messages": _format_messages_openai(messages),
+            "messages": _format_messages(messages),
             "stream": True,
-            "options": {"temperature": temperature},
-            "tools": [tool.__dict__ for tool in tools],
+            "options": options,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.input_schema,
+                    },
+                }
+                for tool in tools
+            ],
         }
-        if max_tokens is not None:
-            payload["options"]["num_predict"] = max_tokens
-        if stop:
-            payload["options"]["stop"] = stop
 
         async with (
             httpx.AsyncClient(base_url=self.base_url, timeout=60.0) as client,
@@ -111,7 +123,8 @@ class OllamaProvider:
                 for tool_call in message.get("tool_calls", []):
                     function = tool_call.get("function", {})
                     yield Chunk(
-                        tool_call_id=tool_call.get("id"),
+                        # Ollama's documented format has no call id.
+                        tool_call_id=tool_call.get("id") or str(uuid4()),
                         tool_name=function.get("name"),
                         tool_arguments=function.get("arguments", "{}"),
                     )

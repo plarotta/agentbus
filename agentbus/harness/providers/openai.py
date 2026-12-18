@@ -2,7 +2,7 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
-from agentbus.harness.providers import Chunk, ToolSchema
+from agentbus.harness.providers import Chunk, SystemPrompt, ToolSchema
 
 
 class OpenAIProvider:
@@ -15,11 +15,13 @@ class OpenAIProvider:
         api_key: str | None = None,
         base_url: str | None = None,
         context_window: int = 128_000,
+        system_prompt: SystemPrompt | None = None,
     ) -> None:
         self.model = model
         self.api_key = api_key
         self.base_url = base_url
         self._context_window = context_window
+        self.system_prompt = system_prompt
 
     @property
     def context_window(self) -> int:
@@ -81,7 +83,7 @@ class OpenAIProvider:
         self,
         messages: list[Any],
         tools: list[ToolSchema],
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         stop: list[str] | None = None,
         signal: Any | None = None,
@@ -95,13 +97,18 @@ class OpenAIProvider:
 
         client = AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
         formatted = self._format_messages(messages)
-        stream = await client.chat.completions.create(
-            model=self.model,
-            messages=formatted,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stop=stop,
-            tools=[
+        if self.system_prompt:
+            formatted.insert(0, {"role": "system", "content": self.system_prompt.render_plain()})
+        # Options left unset are omitted: some models reject any explicit value.
+        options: dict[str, Any] = {}
+        if temperature is not None:
+            options["temperature"] = temperature
+        if max_tokens is not None:
+            options["max_tokens"] = max_tokens
+        if stop:
+            options["stop"] = stop
+        if tools:
+            options["tools"] = [
                 {
                     "type": "function",
                     "function": {
@@ -112,9 +119,12 @@ class OpenAIProvider:
                 }
                 for tool in tools
             ]
-            or None,
-            stream=True,
+        stream = await client.chat.completions.create(
+            model=self.model, messages=formatted, stream=True, **options
         )
+        # Only the first delta of a tool call carries its id; later argument
+        # fragments identify the call by index.
+        call_ids: dict[int, str] = {}
         async for chunk in stream:
             for choice in chunk.choices:
                 delta = getattr(choice, "delta", None)
@@ -124,8 +134,10 @@ class OpenAIProvider:
                     yield Chunk(text=delta.content)
                 for tool_call in getattr(delta, "tool_calls", []) or []:
                     function = getattr(tool_call, "function", None)
+                    if tool_call.id:
+                        call_ids[tool_call.index] = tool_call.id
                     yield Chunk(
-                        tool_call_id=getattr(tool_call, "id", None),
+                        tool_call_id=call_ids.get(tool_call.index),
                         tool_name=getattr(function, "name", None),
                         tool_arguments=getattr(function, "arguments", None),
                     )
