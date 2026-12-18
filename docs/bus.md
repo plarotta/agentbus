@@ -23,6 +23,7 @@ class Message(BaseModel, Generic[T]):
     source_node: str      # set by bus — never forged by nodes
     topic: str            # the topic name
     correlation_id: str | None = None
+    trace_id: str | None = None      # shared by everything one root message caused
     payload: T            # the typed payload
 ```
 
@@ -98,8 +99,9 @@ return an empty list from `bus.history()`.
 
 ### Backpressure
 
-When a subscriber's queue (default size: 100) is full, the configured policy
-applies and a `BackpressureEvent` is published to `/system/backpressure`:
+When a subscriber's queue is full (see `Node.queue_size`, default 100), the
+configured policy applies and a `BackpressureEvent` is published to
+`/system/backpressure`. The first drop for each node is also logged as a warning:
 
 ```python
 class BackpressureEvent(BaseModel):
@@ -127,6 +129,9 @@ class MyNode(Node):
     publications: ClassVar[list[str]] = []
     concurrency: ClassVar[int] = 1
     concurrency_mode: ClassVar[Literal["parallel", "serial"]] = "parallel"
+    queue_size: ClassVar[int] = 100
+    max_retries: ClassVar[int] = 0
+    durable: ClassVar[bool] = False
 ```
 
 | Attribute | Description |
@@ -136,6 +141,33 @@ class MyNode(Node):
 | `publications` | Topic name patterns this node may publish to. Wildcards allowed. Must be a superset of topics actually published to, or the bus raises `UndeclaredPublicationError`. |
 | `concurrency` | Maximum concurrent `on_message` calls in `"parallel"` mode. Ignored in `"serial"` mode. |
 | `concurrency_mode` | `"serial"` enforces one `on_message` at a time. `"parallel"` allows up to `concurrency` concurrent calls. |
+| `queue_size` | Messages that may wait for this node before the topic's backpressure policy drops some. `0` means no limit. |
+| `max_retries` | Extra attempts when `on_message` raises, with a short growing delay. Off by default, because a retry repeats any side effect the failed attempt already had. |
+| `durable` | Redeliver messages this node had not finished when the process stopped. See below. |
+
+### Durable nodes
+
+```python
+class BillingNode(Node):
+    name = "billing"
+    subscriptions = ["/orders"]
+    durable = True
+
+bus = MessageBus(log_store=SqliteLog("journal.db"))
+```
+
+After a restart, `register_node()` queues every message the node had not
+finished, in order, ahead of new ones. Good to know:
+
+- Delivery is **at-least-once**. A message being handled when the process died
+  is handled again, so make its side effects safe to repeat, for example with an
+  idempotency key built from `msg.id`.
+- A node's first registration starts from the current end of the log. It does not
+  replay older history.
+- A message that still fails after `max_retries` counts as finished. The failure
+  is published to `/system/lifecycle`.
+- Progress is stored under the node's `name`. Renaming a node starts it afresh.
+- Durable nodes have no queue limit; `queue_size` is ignored.
 
 ### Lifecycle hooks
 

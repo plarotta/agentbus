@@ -179,44 +179,49 @@ async def _cmd_provider(config) -> str:
 
 
 async def _cmd_trace(bus: MessageBus, query: str | None = None, limit: int = 20) -> str:
-    """Show the causal chain of messages for a given correlation_id.
+    """Show every message one root message caused, across nested requests.
 
     Arguments:
       - None: resolve to the most recent correlation_id in the message log.
-      - A correlation_id (prefix match >= 4 chars): trace that chain.
-      - A topic name: find the most recent message on that topic with a
-        correlation_id, then trace its chain.
+      - A correlation_id or trace_id prefix: trace that chain.
+      - A topic name: trace the most recent message on that topic.
     """
     log = list(bus._message_log)
     if not log:
         return "No messages in the bus log yet."
+
+    def trace_of(m) -> str | None:
+        return m.trace_id or m.correlation_id
 
     target_cid: str | None = None
 
     if query is None:
         for m in reversed(log):
             if m.correlation_id:
-                target_cid = m.correlation_id
+                target_cid = trace_of(m)
                 break
         if target_cid is None:
             return "No correlation IDs in the bus log yet."
     elif query.startswith("/"):
         # Topic-style argument: find the most recent correlated message on it.
         for m in reversed(log):
-            if m.topic == query and m.correlation_id:
-                target_cid = m.correlation_id
+            if m.topic == query and trace_of(m):
+                target_cid = trace_of(m)
                 break
         if target_cid is None:
             return f"No correlated messages found on topic {query!r}."
     else:
-        matches = [m for m in log if m.correlation_id and m.correlation_id.startswith(query)]
+        matches = [
+            m
+            for m in log
+            if (m.correlation_id or "").startswith(query) or (m.trace_id or "").startswith(query)
+        ]
         if not matches:
             return f"No messages match correlation_id prefix {query!r}."
-        target_cid = matches[-1].correlation_id
+        target_cid = trace_of(matches[-1])
 
-    chain = [m for m in log if m.correlation_id == target_cid]
-    if not chain:
-        return f"Correlation ID {target_cid!r} had no retained messages."
+    assert target_cid is not None
+    chain = [m for m in log if trace_of(m) == target_cid]
 
     chain = chain[-limit:]
     header = f"trace {target_cid[:8]}…  ({len(chain)} message(s))"
@@ -281,7 +286,7 @@ Introspection:
   /graph                    Print mermaid topology diagram.
   /echo <topic> [n]         Print last N messages from a topic (default: 5).
   /history [n]              Print last N messages across all topics (default: 10).
-  /trace [cid|topic] [n]    Show the causal chain for a correlation_id, or the
+  /trace [cid|topic] [n]    Show everything one message caused, by id, or the
                             most recent correlated chain touching a topic.
 
 Session:

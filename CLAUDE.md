@@ -61,7 +61,7 @@ uv sync --extra channels     # install both channel extras at once
 uv sync --extra ws           # install websockets for WebSocketTransport + BusServer
 uv sync --extra ui           # install fastapi + uvicorn for the `agentbus ui` web dashboard
 uv sync --extra all          # install all optional deps
-uv run pytest tests/ -v      # run all tests (549 passing)
+uv run pytest tests/ -v      # run all tests (593 passing)
 uv run pytest tests/test_chat.py -v      # single test file
 uv run pytest tests/test_chat.py::TestChatSession::test_headless_echo -v  # single test
 uv run ruff check .          # lint (config in pyproject.toml [tool.ruff])
@@ -209,6 +209,11 @@ Each `NodeHandle` holds a single `asyncio.Queue` (not one per subscribed topic).
 ### concurrency_mode
 `Node.concurrency_mode: Literal["parallel", "serial"] = "parallel"`. When `"serial"`, the bus creates `Semaphore(1)` regardless of `node.concurrency`. Use `"serial"` for nodes that mutate filesystem or system state.
 
+Each node gets one `_node_loop` task per message it may have in flight (`NodeHandle.max_in_flight`).
+
+### Durable nodes
+`Node.durable = True` needs a `CursorStore` (a `LogStore` with `load_cursor`/`save_cursor`; `SqliteLog` is the only one). `register_node` queues everything after the node's saved cursor; a first registration saves the current end of the log instead. The cursor is the offset below which the node has finished everything: `min(in_flight) - 1`, which is safe because queues deliver in offset order. Delivery is at-least-once.
+
 ### `on_message` signature
 `Node.on_message(self, msg: Message)` takes only the message — not `(topic, msg)`. The topic is available as `msg.topic`.
 
@@ -296,7 +301,9 @@ Phase 1–2 tests run without a `MessageBus` instance. `Topic` fan-out tests pas
 - `source_node` on a `Message` is always set by the bus, never by the node
 - Publishing to a topic not in a node's `publications` raises `UndeclaredPublicationError`
 - Publishing a payload that doesn't match the topic's schema raises `TopicSchemaError`
-- `on_message` exceptions never crash the node — caught, logged, published to `/system/lifecycle`
+- `on_message` exceptions never crash the node — caught, retried up to `Node.max_retries` (default 0), logged, published to `/system/lifecycle`
+- `trace_id` is stamped by `MessageBus.publish` from a contextvar set in `_dispatch_message`; `correlation_id` only matches replies to requests
+- Publishes arriving through `BusServer` are stamped `source_node="remote:<name>"`; the name is unauthenticated
 - The harness has zero imports from the bus layer — bridge is always via callback
 - `spin_once()` is the primary testing primitive
 
@@ -351,7 +358,7 @@ Integration points:
 - **Known-benign log filter**: `_ChatBusFilter` is installed on `agentbus.bus` logger during `ChatSession.run()` to suppress "no publishers" (for `/inbound`, which the runner publishes directly) and "no subscribers" (for `/tools/result`, which uses pending futures). Removed in `finally`.
 - **I/O modes**, selected at `_run_inner`: headless stdin/stdout (always available), verbose headless (prints `↳ tool_name` lines from `/planning/status`), and the prompt_toolkit + rich TUI (only when stdout is a TTY AND both `prompt_toolkit` and `rich` are importable AND `--headless` is not set). TUI lives in `chat/_tui.py` — a non-fullscreen shell (normal scrollback preserved) with persistent input history, a bottom toolbar, inline `↳ tool_name` dim lines, and markdown-rendered responses. Test files mock it out.
 - **Session persistence**: `Session` objects at `~/.agentbus/sessions/<uuid>/main.json`. Resume with `agentbus chat --session <id>`. `_cmd_session_list` reads from `DEFAULT_SESSION_ROOT` in `harness/session.py`.
-- **Slash commands**: parsed by `chat/_commands.py::handle_command`. Returns a `CommandResult` with fields `output`, `quit`, `inspect_toggle` (TUI-only signal), `error`. New commands should return `CommandResult`, never print directly — the runner/TUI owns the output surface. `/trace` walks `bus._message_log` by `correlation_id`; `/usage` aggregates `session.turns[].token_count` by role.
+- **Slash commands**: parsed by `chat/_commands.py::handle_command`. Returns a `CommandResult` with fields `output`, `quit`, `inspect_toggle` (TUI-only signal), `error`. New commands should return `CommandResult`, never print directly — the runner/TUI owns the output surface. `/trace` walks `bus._message_log` by `trace_id`; `/usage` aggregates `session.turns[].token_count` by role.
 - **Tool definitions** live in `chat/_tools.py::TOOL_SCHEMAS` (LLM-facing JSON schema) and `TOOL_HANDLERS` (async handlers). Adding a tool requires an entry in both dicts plus listing its name in `ChatConfig.tools`.
 - **Tool permissions** live in `chat/_permissions.py`. `PermissionPolicy.check(tool, params)` returns a `PermissionCheck(decision, reason)` where `decision` is one of `"allow" | "deny" | "approval_required"`. Deny rules short-circuit before approval prompts, so `mode: approval_required` + `deny_commands: ["rm"]` on `bash` is safe. File path rules always `expanduser().resolve()` both the target and the rule root before comparison, so `foo/../../etc/passwd` can't escape an `allow_paths` allowlist. `ChatToolNode` takes `permissions=` and `approval_callback=` kwargs; the callback signature is `(tool: str, params: dict, reason: str) -> Awaitable[bool]` and is called only when a check returns `approval_required`. Any exception from the callback fails closed (treated as denial). The stdin-based prompt in `ChatSession._make_approval_callback` only wires up in `headless` mode with `_is_terminal()` — TUI mode passes `None`, so gated tools are denied until a modal dialog is added.
 - **Tool sandbox** lives in `chat/_sandbox.py`. `SandboxConfig` defaults to subprocess backend with `cpu_seconds=30`, `memory_mb=512`, `max_output_bytes=262144`. `build_sandbox(config)` picks `SubprocessSandbox` (default) or `DockerSandbox` (opt-in). Sandbox is **on by default** — a missing `sandbox:` block still gets conservative limits. Only `bash` and `code_exec` are sandboxed (tracked in `_tools.py::_SANDBOXED_TOOLS`); `file_read` / `file_write` rely on permissions alone since sandboxing file I/O would defeat its purpose. Ordering: `permissions.check()` runs *before* sandbox dispatch, so a denied command never reaches a child process. Subprocess backend specifics: `_preexec_limits` imports `resource` inside the closure (Windows-safe), applies `RLIMIT_CPU` and `RLIMIT_AS` (swallowing `ValueError/OSError` because macOS's `RLIMIT_AS` is unreliable — prefer Docker on Darwin for real memory isolation), and calls `os.setsid()` so timeout can `os.killpg(os.getpgid(proc.pid), 9)` the whole process group. Env is scrubbed to `DEFAULT_ENV_ALLOWLIST = ("PATH","HOME","LANG","LC_ALL","TERM")` plus `env_passthrough`. Workdir defaults to a per-invocation `tempfile.mkdtemp(prefix="agentbus-sandbox-")` that is `shutil.rmtree`'d in `finally`. Docker backend: `DockerSandbox.__init__` raises `RuntimeError` if `shutil.which("docker")` is `None`; argv wires `--rm --read-only --memory --cpus -v host:/workspace:rw -w /workspace` plus `--network none` unless `network: true`. Timeout cushion is `timeout + 2s` (container startup overhead).

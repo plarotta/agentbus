@@ -105,6 +105,7 @@ class Message(BaseModel, Generic[T]):
     source_node: str    # set by bus — nodes cannot forge this
     topic: str          # the topic name the message was published to
     correlation_id: str | None   # used by request/reply pattern
+    trace_id: str | None         # shared by everything one root message caused
     payload: T          # the typed payload
 ```
 
@@ -202,12 +203,13 @@ bus.publish(topic, payload)
           └─ resolve request/reply futures
 ```
 
-Inside `spin()`, each node has an independent `asyncio.Task` (`_node_loop`) that:
+Inside `spin()`, each node has `concurrency` independent
+`asyncio.Task`s (`_node_loop`; one in `"serial"` mode) that each:
 
 1. Reads from its queue
 2. Acquires the node's semaphore (respects `concurrency_mode`)
 3. Calls `on_message(msg)`
-4. Handles exceptions, updates circuit breaker
+4. On an exception, updates the circuit breaker and retries up to `max_retries` times
 5. Increments `processed` counter; checks termination conditions
 
 ---

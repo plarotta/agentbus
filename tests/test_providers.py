@@ -197,7 +197,7 @@ async def test_anthropic_omits_unset_options(api):
     from agentbus.harness.providers.anthropic import AnthropicProvider
 
     api.responses = [anthropic_stream(text_block("hi"))]
-    async for _ in AnthropicProvider("m", api_key="test").complete(
+    async for _ in AnthropicProvider("m", api_key="test").complete(  # pragma: allowlist secret
         [{"role": "user", "content": "hi"}], []
     ):
         pass

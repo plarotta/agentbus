@@ -8,6 +8,7 @@ from agentbus.message import Message
 from agentbus.utils import CircuitBreaker
 
 _DEFAULT_MAX_ERRORS = 10
+_DEFAULT_QUEUE_SIZE = 100
 
 
 class NodeState(enum.Enum):
@@ -70,6 +71,16 @@ class Node(ABC):
     publications: ClassVar[list[str]] = []
     concurrency: ClassVar[int] = 1
     concurrency_mode: ClassVar[Literal["parallel", "serial"]] = "parallel"
+    # Messages that may wait for this node before the topic's backpressure
+    # policy drops some. 0 = no limit.
+    queue_size: ClassVar[int] = _DEFAULT_QUEUE_SIZE
+    # Extra attempts when on_message raises. Off by default because a retry
+    # repeats any side effect the failed attempt already had.
+    max_retries: ClassVar[int] = 0
+    # Redeliver messages this node had not finished when the process stopped.
+    # Needs a durable log (SqliteLog). Delivery is at-least-once, so on_message
+    # must tolerate seeing a message twice. Durable nodes have no queue limit.
+    durable: ClassVar[bool] = False
 
     @property
     def logger(self) -> logging.Logger:
@@ -88,9 +99,6 @@ class Node(ABC):
 
     async def on_shutdown(self) -> None:
         """Called when the bus begins shutdown."""
-
-
-_DEFAULT_QUEUE_SIZE = 100
 
 
 class NodeHandle:
@@ -113,10 +121,11 @@ class NodeHandle:
         self.node = node
         self.state = NodeState.CREATED
         self.queue: asyncio.Queue[Message] = asyncio.Queue(maxsize=queue_size)
-        if node.concurrency_mode == "serial":
-            self.semaphore = asyncio.Semaphore(1)
-        else:
-            self.semaphore = asyncio.Semaphore(max(1, node.concurrency))
+        self.max_in_flight = 1 if node.concurrency_mode == "serial" else max(1, node.concurrency)
+        self.semaphore = asyncio.Semaphore(self.max_in_flight)
+        # Log offsets being handled right now, and the highest one taken so far.
+        self.in_flight: set[int] = set()
+        self.last_offset: int = 0
         # Per-node metrics (updated by the bus during spin)
         self.messages_received: int = 0
         self.messages_published: int = 0
