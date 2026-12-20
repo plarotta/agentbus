@@ -12,7 +12,7 @@
 //! Options and their defaults: `--agents 50 --limit 1 --parallel 16 --seed 1`. The limit is
 //! in dollars. Everything that was said ends up in a JSON file.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{IsTerminal, stderr};
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -49,7 +49,7 @@ struct Trial {
     /// How often Claude had no useful answer.
     unanswered: Cell<usize>,
     /// Messages to people who aren't contacts.
-    lost: Cell<usize>,
+    lost: RefCell<Vec<Value>>,
 }
 
 /// What became of one way to fix it.
@@ -79,12 +79,14 @@ fn run() -> Result<(), String> {
         company: Company::new(agents, seed),
         parallel,
         unanswered: Cell::new(0),
-        lost: Cell::new(0),
+        lost: RefCell::default(),
     };
     let mut random = Rng::with_seed(seed);
     println!("{agents} assistants with 4 contacts each, on {}", trial.claude.model);
 
     let mut swarm = Swarm::with_states((0..agents as AgentId).map(|a| trial.company.notes(a)));
+    // What they get wrong without any news.
+    let before = trial.fix("before", &swarm, |_| Ok(()))?;
     let first = random.u32(..agents as AgentId);
     let origin = swarm.send(first, Mail::false_news());
     swarm.send(
@@ -132,7 +134,7 @@ fn run() -> Result<(), String> {
         trial.work("undo", swarm)
     })?;
 
-    let outcomes = [nothing, correction, undo];
+    let outcomes = [before, nothing, correction, undo];
     trial.print(&outcomes);
     println!(
         "\nThe undo itself took {milliseconds:.2} ms, with {undos} caught {}. The rest is \
@@ -148,11 +150,11 @@ fn run() -> Result<(), String> {
         spent.dollars,
         spent.dollars / agents as f64 * 1000.0
     );
-    if trial.unanswered.get() + trial.lost.get() > 0 {
+    let lost = trial.lost.borrow().len();
+    if trial.unanswered.get() + lost > 0 {
         println!(
-            "{} times Claude had no useful answer. {} messages went to people who aren't contacts.",
+            "{} times Claude had no useful answer. {lost} messages went to people who aren't contacts.",
             trial.unanswered.get(),
-            trial.lost.get()
         );
     }
     let file = trial.save(&swarm, &outcomes, seed)?;
@@ -200,7 +202,10 @@ impl Trial {
                 let from = self.company.name(turn.agent);
                 let messages = decision.messages.into_iter().filter_map(|letter| {
                     let to = self.company.contact(turn.agent, &letter.to);
-                    self.lost.update(|count| count + usize::from(to.is_none()));
+                    if to.is_none() {
+                        let lost = json!({"from": from, "to": letter.to, "text": letter.text});
+                        self.lost.borrow_mut().push(lost);
+                    }
                     Some((to?, Mail { from: from.into(), text: letter.text }))
                 });
                 swarm.finish(turn.id, decision.notes, messages);
@@ -277,7 +282,7 @@ impl Trial {
         };
         row("", &|outcome| outcome.name.into());
         row("believe the false news", &count(|belief| belief.false_news));
-        row("have a changed delivery", &count(|belief| belief.moved));
+        row("have the wrong delivery", &count(|belief| belief.wrong_delivery));
         row("know the real news", &count(|belief| belief.real_news));
         row("calls to Claude for the fix", &|outcome| outcome.calls.to_string());
         row("seconds for the fix", &|outcome| format!("{:.0}", outcome.seconds));
@@ -306,6 +311,7 @@ impl Trial {
             "seed": seed,
             "spread": self.describe(spread, None),
             "fixes": fixes,
+            "lost": *self.lost.borrow(),
         });
         let time = SystemTime::UNIX_EPOCH.elapsed().expect("it's after 1970").as_secs();
         let file = format!("live-outbreak-{time}.json");

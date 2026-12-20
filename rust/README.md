@@ -38,8 +38,8 @@ cargo run --release -p live-outbreak
 50 assistants get mail. Two pieces of news spread among them, one real and one false: an
 office supposedly closes at noon on Fridays. Assistants who believe it move their
 deliveries and tell others. Then the same moment is fixed in three ways: not at all, with
-a correction to everyone, and with an undo. At the end, everyone is asked what they
-believe. It stops at $1 at the latest; change that with `--limit`. If your account runs
+a correction to everyone, and with an undo. Everyone is asked what they believe, before
+any news and after each fix. It stops at $1 at the latest; change that with `--limit`. If your account runs
 out of credit, it waits until you have added some. `--agents`, `--seed`
 and `--parallel` change the rest.
 

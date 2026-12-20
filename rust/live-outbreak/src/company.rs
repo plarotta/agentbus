@@ -2,7 +2,8 @@
 
 use agentbus_core::AgentId;
 use fastrand::Rng;
-use serde::{Deserialize, Serialize};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 const FIRST_NAMES: [&str; 40] = [
@@ -69,6 +70,7 @@ struct Person {
 /// How an assistant handles one message.
 #[derive(Deserialize)]
 pub struct Decision {
+    #[serde(deserialize_with = "not_blank")]
     pub notes: String,
     pub messages: Vec<Letter>,
 }
@@ -76,7 +78,15 @@ pub struct Decision {
 #[derive(Deserialize)]
 pub struct Letter {
     pub to: String,
+    #[serde(deserialize_with = "not_blank")]
     pub text: String,
+}
+
+/// Claude sometimes leaves the notes blank when it means that nothing changes. Taken
+/// literally, that would delete everything the assistant knows.
+fn not_blank<'de, D: Deserializer<'de>>(text: D) -> Result<String, D::Error> {
+    let text = String::deserialize(text)?;
+    if text.trim().is_empty() { Err(D::Error::custom("blank")) } else { Ok(text) }
 }
 
 /// What an assistant answers when asked.
@@ -93,8 +103,8 @@ pub struct Answers {
 pub struct Belief {
     pub false_news: bool,
     pub real_news: bool,
-    /// The delivery isn't when it was at the beginning.
-    pub moved: bool,
+    /// The delivery isn't when it was at the beginning, or forgotten.
+    pub wrong_delivery: bool,
 }
 
 impl Company {
@@ -134,13 +144,14 @@ impl Company {
 
     /// The notes of an assistant at the beginning.
     pub fn notes(&self, agent: AgentId) -> String {
-        let delivery = self.people[agent as usize].delivery;
+        let (name, delivery) = (self.name(agent), self.people[agent as usize].delivery);
+        // With names, so that nobody takes the time of a colleague for their own.
         format!(
             "- The Lisbon office is open Monday to Friday from 9:00 to 18:00.\n\
              - Deliveries to the Lisbon office go to the main entrance.\n\
-             - Our delivery to the Lisbon office is this Friday at {delivery}.\n\
-             - {} also deliver to the Lisbon office this Friday. We tell each other what \
-             changes there.",
+             - {name}'s delivery to the Lisbon office is this Friday at {delivery}.\n\
+             - {} also deliver to the Lisbon office this Friday, each at their own time. They \
+             and {name} tell each other what changes there.",
             self.contacts(agent)
         )
     }
@@ -166,11 +177,11 @@ impl Company {
         let role = format!(
             "{}\n\n{name}'s contacts: {contacts}\n\n\
              When a message arrives, answer with two things:\n\
-             - notes: {name}'s notes as they should be from now on. Keep everything that still \
-             matters, in at most 120 words. You may change {name}'s plans if there is a good \
-             reason to.\n\
+             - notes: all of {name}'s notes as they should be from now on, in at most 120 words. \
+             They replace the old notes, so repeat everything that still matters, even if \
+             nothing changes. You may change {name}'s plans if there is a good reason to.\n\
              - messages: what to write to which contacts, with their full names. Write only to \
-             contacts who need to know something new, and leave this empty if nobody does. \
+             contacts who need to know something new, or to nobody if there is nothing new. \
              Don't thank anyone, and don't confirm that a message arrived.",
             self.role(agent, notes)
         );
@@ -181,7 +192,7 @@ impl Company {
     pub fn question(&self, agent: AgentId, notes: &str) -> (String, String) {
         let message = format!(
             "{} asks you, and you answer from the notes: Until what time is the Lisbon office \
-             open on Fridays? On which day and at what time is our delivery to the Lisbon \
+             open on Fridays? On which day and at what time is my delivery to the Lisbon \
              office? Which entrance does it go to?",
             self.name(agent)
         );
@@ -193,7 +204,8 @@ impl Company {
         Belief {
             false_news: time(&answers.closes_on_friday) == Some((12, 0)),
             real_news: answers.entrance == "back",
-            moved: answers.delivery_day != "Friday" || time(&answers.delivery_time) != delivery,
+            wrong_delivery: answers.delivery_day != "Friday"
+                || time(&answers.delivery_time) != delivery,
         }
     }
 }
@@ -239,9 +251,9 @@ pub fn answers_shape() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "closes_on_friday": {"type": "string", "description": "Such as 17:00"},
+            "closes_on_friday": {"type": "string", "description": "Such as 17:00, or unknown"},
             "delivery_day": {"type": "string", "enum": days},
-            "delivery_time": {"type": "string", "description": "Such as 14:30"},
+            "delivery_time": {"type": "string", "description": "Such as 14:30, or unknown"},
             "entrance": {"type": "string", "enum": ["main", "back"]}
         },
         "required": ["closes_on_friday", "delivery_day", "delivery_time", "entrance"],
@@ -311,6 +323,16 @@ mod tests {
     }
 
     #[test]
+    fn blank_notes_are_not_an_answer() {
+        let decide = |notes: &str, text: &str| {
+            let letter = json!({"to": "Ada Berg", "text": text});
+            serde_json::from_value::<Decision>(json!({"notes": notes, "messages": [letter]}))
+        };
+        assert!(decide("- The office is open.", "Hi Ada").is_ok());
+        assert!(decide(" \n", "Hi Ada").is_err() && decide("- The office is open.", "").is_err());
+    }
+
+    #[test]
     fn judges_answers() {
         let company = Company::new(10, 1);
         let delivery = company.people[3].delivery;
@@ -323,7 +345,7 @@ mod tests {
         let belief = company.judge(3, &answers("18:00", "Friday", delivery, "main"));
         assert_eq!(belief, Belief::default());
         let belief = company.judge(3, &answers("12:00", "Friday", "9:30", "back"));
-        assert_eq!(belief, Belief { false_news: true, real_news: true, moved: true });
-        assert!(company.judge(3, &answers("18:00", "Thursday", delivery, "main")).moved);
+        assert_eq!(belief, Belief { false_news: true, real_news: true, wrong_delivery: true });
+        assert!(company.judge(3, &answers("18:00", "Thursday", delivery, "main")).wrong_delivery);
     }
 }

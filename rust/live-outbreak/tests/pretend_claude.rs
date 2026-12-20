@@ -76,7 +76,12 @@ fn answer(mut connection: TcpStream, number: usize, credit: usize) -> std::io::R
             "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\nconnection: close\r\n\r\nslow down"
         );
     }
-    let text = think(&serde_json::from_slice(&body)?).to_string();
+    let mut thought = think(&serde_json::from_slice(&body)?);
+    if number % 20 == 13 && thought.get("notes").is_some() {
+        // The real one does this too.
+        thought["notes"] = json!("");
+    }
+    let text = thought.to_string();
     let (first, second) = text.split_at(text.len() / 2);
     let delta = |text| json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": text}});
     let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 500, "output_tokens": 1}}});
@@ -132,10 +137,12 @@ fn compares_the_three_ways_to_fix_it() {
         let line = printed.lines().find(|line| line.starts_with(label)).expect(label);
         line[label.len()..].split_whitespace().collect()
     };
-    assert_eq!(row("believe the false news"), ["50/50", "0/50", "0/50"], "{printed}");
-    assert_eq!(row("have a changed delivery"), ["50/50", "50/50", "0/50"], "{printed}");
-    assert_eq!(row("know the real news"), ["50/50", "50/50", "50/50"], "{printed}");
-    assert_eq!(row("calls to Claude for the fix")[..2], ["0", "50"], "{printed}");
+    assert_eq!(row("believe the false news"), ["0/50", "50/50", "0/50", "0/50"], "{printed}");
+    assert_eq!(row("have the wrong delivery"), ["0/50", "50/50", "50/50", "0/50"], "{printed}");
+    assert_eq!(row("know the real news"), ["0/50", "50/50", "50/50", "50/50"], "{printed}");
+    // One for each assistant, and perhaps some that failed the first time.
+    let calls: usize = row("calls to Claude for the fix")[2].parse().unwrap();
+    assert!((50..55).contains(&calls), "{printed}");
     let spread = "201 of these spread the false news, to 50 of 50 assistants.";
     let traced = "The trail leads back to the first one from 201 of these 201.";
     assert!(printed.contains(spread) && printed.contains(traced), "{printed}");
@@ -144,7 +151,7 @@ fn compares_the_three_ways_to_fix_it() {
     let file = fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
     let saved: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
     assert_eq!(saved["spread"].as_array().unwrap().len(), 50);
-    let undo = &saved["fixes"][2];
+    let undo = &saved["fixes"][3];
     assert_eq!(undo["name"], "undo");
     for assistant in undo["assistants"].as_array().unwrap() {
         // Either from before the outbreak, or after reading the other messages again.
