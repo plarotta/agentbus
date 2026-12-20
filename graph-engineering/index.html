@@ -983,7 +983,7 @@ and swarm workers extend that graph without special orchestration paths.</p>
 graph while it works, and then replace or add nodes as your product requires.</p>
 <h2 id="reliability-at-graph-boundaries">Reliability at graph boundaries<a class="headerlink" href="#reliability-at-graph-boundaries" title="Permanent link">&para;</a></h2>
 <p>AgentBus applies reliability mechanisms where edges fail: schema validation,
-bounded queues with explicit backpressure behavior, request/reply timeouts,
+queues that overflow to disk instead of dropping messages, request/reply timeouts,
 circuit breakers, correlation-aware structured logging, graceful draining, and
 atomic session writes. The chat runner adds sandboxing and permission policy to
 tool execution.</p>

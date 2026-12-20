@@ -1045,12 +1045,13 @@ same planner, tool, memory, and channel nodes available to your own system.</p>
 </tr>
 </tbody>
 </table>
-<p>Nodes declare what they publish and subscribe to. The bus enforces schema correctness at runtime. No node can fake another node's identity — <code>source_node</code> is always set by the bus.</p>
+<p>Nodes declare what they publish and subscribe to. The bus enforces schema correctness at runtime. No node can fake another node's identity — <code>source_node</code> is always set by the bus, and unauthenticated WebSocket clients are marked <code>remote:&lt;name&gt;</code>.</p>
 <h2 id="install">Install<a class="headerlink" href="#install" title="Permanent link">&para;</a></h2>
 <p>With <a href="https://github.com/astral-sh/uv">uv</a> (recommended):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>uv<span class="w"> </span>sync<span class="w"> </span>--extra<span class="w"> </span>anthropic<span class="w">     </span><span class="c1"># or: openai, ollama, cli, tui, mcp, slack, telegram, channels, all</span>
 </code></pre></div>
-<p>Plain pip works too — <code>pip install "agentbus-graph[anthropic]"</code>, etc.</p>
+<p>Plain pip works too. The package is not on PyPI yet, so install from GitHub:
+<code>pip install "agentbus-graph[anthropic] @ git+https://github.com/plarotta/agentbus"</code>.</p>
 <h2 id="first-run">First run<a class="headerlink" href="#first-run" title="Permanent link">&para;</a></h2>
 <p>For the fastest path to a working config, run the interactive wizard — it
 picks provider + model, tools, memory, and each channel plugin's own
@@ -1174,7 +1175,7 @@ doctor</code> against the new file:</p>
 <tr>
 <td><code>/system/backpressure</code></td>
 <td><code>BackpressureEvent</code></td>
-<td>Queue overflow</td>
+<td>A node falls behind, or a message is dropped</td>
 </tr>
 <tr>
 <td><code>/system/telemetry</code></td>

@@ -1523,13 +1523,14 @@ directly. Import as:</p>
 <a id="__codelineno-15-8" name="__codelineno-15-8" href="#__codelineno-15-8"></a>    <span class="n">queue_depths</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span>       <span class="c1"># {&quot;planner&quot;: 0, &quot;browser&quot;: 3}</span>
 </code></pre></div>
 <h3 id="backpressureevent">BackpressureEvent<a class="headerlink" href="#backpressureevent" title="Permanent link">&para;</a></h3>
-<p>Published to <code>/system/backpressure</code> when a subscriber queue drops a message.</p>
+<p>Published to <code>/system/backpressure</code> when a node falls behind or a message is
+dropped. See <a href="../bus/#backpressure">Backpressure</a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">BackpressureEvent</span><span class="p">(</span><span class="n">BaseModel</span><span class="p">):</span>
 <a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a>    <span class="n">topic</span><span class="p">:</span> <span class="nb">str</span>
 <a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a>    <span class="n">subscriber_node</span><span class="p">:</span> <span class="nb">str</span>
-<a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a>    <span class="n">queue_size</span><span class="p">:</span> <span class="nb">int</span>
-<a id="__codelineno-16-5" name="__codelineno-16-5" href="#__codelineno-16-5"></a>    <span class="n">dropped_message_id</span><span class="p">:</span> <span class="nb">str</span>
-<a id="__codelineno-16-6" name="__codelineno-16-6" href="#__codelineno-16-6"></a>    <span class="n">policy</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;drop-oldest&quot;</span><span class="p">,</span> <span class="s2">&quot;drop-newest&quot;</span><span class="p">]</span>
+<a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a>    <span class="n">queue_size</span><span class="p">:</span> <span class="nb">int</span>                         <span class="c1"># messages waiting</span>
+<a id="__codelineno-16-5" name="__codelineno-16-5" href="#__codelineno-16-5"></a>    <span class="n">dropped_message_id</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>   <span class="c1"># None under &quot;spill&quot;</span>
+<a id="__codelineno-16-6" name="__codelineno-16-6" href="#__codelineno-16-6"></a>    <span class="n">policy</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;spill&quot;</span><span class="p">,</span> <span class="s2">&quot;drop-oldest&quot;</span><span class="p">,</span> <span class="s2">&quot;drop-newest&quot;</span><span class="p">]</span>
 </code></pre></div>
 <h3 id="telemetryevent">TelemetryEvent<a class="headerlink" href="#telemetryevent" title="Permanent link">&para;</a></h3>
 <p>Published to <code>/system/telemetry</code> by the harness for operational observability.</p>

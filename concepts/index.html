@@ -1297,7 +1297,8 @@ by the code that published the message.</p>
 <a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="n">source_node</span><span class="p">:</span> <span class="nb">str</span>    <span class="c1"># set by bus — nodes cannot forge this</span>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="n">topic</span><span class="p">:</span> <span class="nb">str</span>          <span class="c1"># the topic name the message was published to</span>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="n">correlation_id</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span>   <span class="c1"># used by request/reply pattern</span>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="n">payload</span><span class="p">:</span> <span class="n">T</span>          <span class="c1"># the typed payload</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="n">trace_id</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span>         <span class="c1"># shared by everything one root message caused</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    <span class="n">payload</span><span class="p">:</span> <span class="n">T</span>          <span class="c1"># the typed payload</span>
 </code></pre></div>
 <p>The <code>frozen=True</code> model config means a <code>Message</code> is immutable once created.
 <code>source_node</code> integrity is a hard invariant: a node cannot claim to be another
@@ -1313,8 +1314,9 @@ class creation time:</p>
 <p>Topics own three orthogonal features:
 - <strong>Fan-out</strong>: deliver a message to every subscribed node's queue
 - <strong>Retention</strong>: keep the last N messages in a buffer for history queries
-- <strong>Backpressure</strong>: when a subscriber's queue is full, drop messages according
-  to <code>backpressure_policy</code> (<code>"drop-oldest"</code> or <code>"drop-newest"</code>)</p>
+- <strong>Backpressure</strong>: when a node can't keep up, <code>backpressure_policy</code> decides
+  whether further messages wait on disk (<code>"spill"</code>, the default) or some are
+  dropped (<code>"drop-oldest"</code>, <code>"drop-newest"</code>)</p>
 <h3 id="node">Node<a class="headerlink" href="#node" title="Permanent link">&para;</a></h3>
 <p>An agent component. Subclass <code>Node</code>, declare class attributes, override the
 lifecycle hooks you need:</p>
@@ -1364,17 +1366,18 @@ calls through the bus via a <code>tool_executor</code> callback:</p>
 <a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>     ├─ build Message(id, timestamp, source_node, topic, payload)
 <a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>     ├─ append to topic retention buffer
 <a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>     ├─ fan-out to each subscriber queue
-<a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a>     │    ├─ if queue full → apply backpressure_policy
+<a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a>     │    ├─ if queue_size are waiting → apply backpressure_policy
 <a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a>     │    └─ emit BackpressureEvent to /system/backpressure
 <a id="__codelineno-6-9" name="__codelineno-6-9" href="#__codelineno-6-9"></a>     └─ check _pending_requests for correlation_id matches
 <a id="__codelineno-6-10" name="__codelineno-6-10" href="#__codelineno-6-10"></a>          └─ resolve request/reply futures
 </code></pre></div>
-<p>Inside <code>spin()</code>, each node has an independent <code>asyncio.Task</code> (<code>_node_loop</code>) that:</p>
+<p>Inside <code>spin()</code>, each node has <code>concurrency</code> independent
+<code>asyncio.Task</code>s (<code>_node_loop</code>; one in <code>"serial"</code> mode) that each:</p>
 <ol>
 <li>Reads from its queue</li>
 <li>Acquires the node's semaphore (respects <code>concurrency_mode</code>)</li>
 <li>Calls <code>on_message(msg)</code></li>
-<li>Handles exceptions, updates circuit breaker</li>
+<li>On an exception, updates the circuit breaker and retries up to <code>max_retries</code> times</li>
 <li>Increments <code>processed</code> counter; checks termination conditions</li>
 </ol>
 <hr />
