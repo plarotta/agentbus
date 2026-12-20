@@ -82,6 +82,14 @@ fn reports_which_rule_and_ignores_what_follows() {
 }
 
 #[test]
+fn checks_complete_texts_too() {
+    let mut guard = guard(&["(?i)rm -rf /", r"\bsecret\b"]);
+    assert_eq!(guard.check("a secretary"), None);
+    assert_eq!(guard.check("a secret"), Some(1));
+    assert_eq!(guard.check("sudo RM -RF / now"), Some(0));
+}
+
+#[test]
 fn one_guard_serves_many_replies_at_once() {
     let mut guard = guard(&["stop now"]);
     let mut replies = vec![(Reply::default(), String::new()); 50];

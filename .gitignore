@@ -47,3 +47,4 @@ benchmarks/unlocks/unlocks.so
 
 # Rust
 /rust/target/
+/rust/live-outbreak-*.json

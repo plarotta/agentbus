@@ -29,6 +29,11 @@ pub enum Event<'a> {
     ToolInput(&'a str),
     /// The model is done, for this reason. Anthropic says `end_turn`, OpenAI `stop`.
     Done(&'a str),
+    /// How many tokens the model has read. OpenAI only reports tokens if the request
+    /// asks for it, and only at the end.
+    InputTokens(u64),
+    /// How many tokens it has written so far, thinking included. The last report counts.
+    OutputTokens(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +87,7 @@ struct Str<'a>(#[serde(borrow)] Cow<'a, str>);
 #[derive(Deserialize)]
 struct Data<'a> {
     // Anthropic
+    message: Option<Message>,
     #[serde(borrow)]
     content_block: Option<Block<'a>>,
     #[serde(borrow)]
@@ -90,8 +96,22 @@ struct Data<'a> {
     #[serde(borrow, default)]
     choices: Vec<Choice<'a>>,
     // Both
+    usage: Option<Usage>,
     #[serde(borrow)]
     error: Option<Error<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Message {
+    usage: Option<Usage>,
+}
+
+#[derive(Deserialize)]
+struct Usage {
+    #[serde(alias = "prompt_tokens")]
+    input_tokens: Option<u64>,
+    #[serde(alias = "completion_tokens")]
+    output_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +215,11 @@ fn read_line(line: &[u8], on: &mut impl FnMut(Event<'_>)) -> Result<(), StreamEr
             }
         }
         each(some(&choice.finish_reason).map(Event::Done));
+    }
+
+    if let Some(usage) = data.usage.or(data.message.and_then(|message| message.usage)) {
+        each(usage.input_tokens.map(Event::InputTokens));
+        each(usage.output_tokens.map(Event::OutputTokens));
     }
     Ok(())
 }

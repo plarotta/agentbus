@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "kill-switch", "outbreak"]
+members = ["core", "kill-switch", "live-outbreak", "outbreak"]
 resolver = "3"
 
 [workspace.package]

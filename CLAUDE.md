@@ -322,6 +322,7 @@ Phase 1–2 tests run without a `MessageBus` instance. `Topic` fan-out tests pas
 - **`Swarm::undo` must be exact.** `tests/world/mod.rs` audits random swarms: each agent's state must follow from its live history, every live message is in exactly one place, and an undo takes back neither more nor less than the message caused. Run `cargo run --release --example worlds 1000000` after touching `swarm.rs`.
 - **A cancelled turn has no effect**, whatever its host still does: `finish` returns false and `act` returns None.
 - **`Guard` rules need a maximum length**, because a match that could go on forever would hold the reply back forever. `Guard::new` refuses others.
+- **`kill-switch/` and `live-outbreak/` call Claude and cost money.** Their tests run against a pretend API on this computer, so never need a key.
 - **`demos/outbreak/core.js` is generated** by `demos/outbreak/build.sh` from `rust/outbreak`. Rebuild and commit it after changing either crate, or the page runs old code.
 
 ## Key Invariants

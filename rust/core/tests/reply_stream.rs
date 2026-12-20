@@ -94,13 +94,23 @@ fn reads_both_formats_however_the_bytes_are_cut_up() {
         r#"ToolInput("{\"seats\": ")"#,
         r#"ToolInput("2}")"#,
     ];
-    for (body, id, extra, reason) in [
-        (ANTHROPIC, "toolu_1", vec![r#"Thinking("Hm.")"#], r#"Done("tool_use")"#),
-        (OPENAI, "call_1", vec![], r#"Done("tool_calls")"#),
+    for (body, id, before, after) in [
+        (
+            ANTHROPIC,
+            "toolu_1",
+            vec!["InputTokens(25)", "OutputTokens(1)", r#"Thinking("Hm.")"#],
+            vec![r#"Done("tool_use")"#, "OutputTokens(89)"],
+        ),
+        (
+            OPENAI,
+            "call_1",
+            vec![],
+            vec![r#"Done("tool_calls")"#, "InputTokens(9)", "OutputTokens(9)"],
+        ),
     ] {
-        let mut expected: Vec<String> = extra.into_iter().map(String::from).collect();
+        let mut expected: Vec<String> = before.into_iter().map(String::from).collect();
         expected.extend(same.iter().map(|event| event.replace("ID", id)));
-        expected.push(reason.into());
+        expected.extend(after.into_iter().map(String::from));
 
         for body in [body.to_owned(), body.replace('\n', "\r\n")] {
             let bytes = body.as_bytes();

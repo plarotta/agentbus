@@ -440,7 +440,7 @@ impl World {
         let mut checker = Guard::new(&[rumor.rule]).expect("a valid rule");
 
         let began = clock();
-        let path = self.swarm.trace(caught, |_, text| breaks_rule(&mut checker, text));
+        let path = self.swarm.trace(caught, |_, text| checker.check(text).is_some());
         let undone = self.swarm.undo(path[path.len() - 1]).expect("kept since it began");
         let milliseconds = clock() - began;
 
@@ -509,13 +509,6 @@ impl World {
         };
         serde_json::to_string(&snapshot).expect("made of simple types")
     }
-}
-
-/// Whether a finished text breaks a rule.
-fn breaks_rule(guard: &mut Guard, text: &str) -> bool {
-    let (mut reply, mut out) = (Reply::default(), String::new());
-    guard.push(&mut reply, text, &mut out) != Verdict::Continue
-        || guard.end(&mut reply, &mut out) != Verdict::Continue
 }
 
 /// In milliseconds. Only used to measure how long an undo takes.

@@ -187,6 +187,19 @@ impl Guard {
         Verdict::Continue
     }
 
+    /// Check a text that is already complete. Returns the rule that it breaks.
+    pub fn check(&mut self, text: &str) -> Option<usize> {
+        let (mut reply, mut out) = (Reply::default(), String::new());
+        let verdict = match self.push(&mut reply, text, &mut out) {
+            Verdict::Continue => self.end(&mut reply, &mut out),
+            stop => stop,
+        };
+        match verdict {
+            Verdict::Continue => None,
+            Verdict::Stop { rule, .. } => Some(rule),
+        }
+    }
+
     /// Move every match that may be under way past one character. Returns the rule and
     /// the beginning of a match, if one is now complete.
     fn step(&mut self, reply: &mut Reply, at: u64, char: char) -> Option<(usize, u64)> {

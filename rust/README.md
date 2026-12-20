@@ -29,6 +29,19 @@ export ANTHROPIC_API_KEY=...
 cargo run --release -p kill-switch -- "Tell me about the sea." "(?i)\bwhales?\b"
 ```
 
+**A live outbreak**, in which every agent is a call to Claude:
+
+```bash
+cargo run --release -p live-outbreak
+```
+
+50 assistants get mail. Two pieces of news spread among them, one real and one false: an
+office supposedly closes at noon on Fridays. Assistants who believe it move their
+deliveries and tell others. Then the same moment is fixed in three ways: not at all, with
+a correction to everyone, and with an undo. At the end, everyone is asked what they
+believe. It stops at $1 at the latest; change that with `--limit`. `--agents`, `--seed`
+and `--parallel` change the rest.
+
 ## How an undo works
 
 Handling one message is a *turn*. It changes the agent's state and sends messages, both
@@ -58,7 +71,7 @@ One core of a small cloud machine, December 20, 2026. `core/examples/speed.rs` a
 
 | | Python | Rust | |
 |---|---:|---:|---:|
-| Read and check pieces of 100,000 live replies, 5 rules | 540,000/s | 4,160,000/s | 8x |
+| Read and check pieces of 100,000 live replies, 5 rules | 540,000/s | 4,000,000/s | 7x |
 | Route messages between 100,000 agents and remember what caused what | 270,000/s | 6,960,000/s | 26x |
 | Undo 200,000 messages that reached 65,974 agents | 83 ms | 13.5 ms | 6x |
 
@@ -78,6 +91,8 @@ cargo run --release --example worlds 1000000
 - **Rules** run against a slow and simple version on 200,000 random texts that are cut up at
   random. What gets out must match to the byte.
 - **Reply reading** cuts a sample reply in each format at every possible byte.
+- **The live outbreak** runs against a pretend Claude that sometimes fails like the real one
+  does: rate limits, overload and broken connections.
 
 ## Related work
 

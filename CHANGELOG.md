@@ -13,6 +13,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `rust/README.md`.
 - **`demos/outbreak`**, a web page with 100,000 pretend agents on that core. Give one a
   false message, watch it spread, then take it all back.
+- **`rust/live-outbreak`**, an outbreak of false news among real agents that compares
+  three ways to fix it: no fix, a correction and an undo.
 - **Agents by ID.** A node with an `agent_id()` is many agents in one. Each has its
   own message order and, with `agent_state`, its own memory, which changes exactly
   once per message even across a crash. Waiting agents take no memory. See

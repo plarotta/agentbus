@@ -156,9 +156,16 @@ impl fmt::Display for TooOld {
 impl std::error::Error for TooOld {}
 
 impl<P, S: Clone + Default, A> Swarm<P, S, A> {
+    /// All agents begin with the same state.
     pub fn new(agents: usize) -> Self {
+        Self::with_states(vec![S::default(); agents])
+    }
+
+    /// One agent for each of these states.
+    pub fn with_states(states: impl IntoIterator<Item = S>) -> Self {
+        let agent = |state| Agent { state, ..Agent::default() };
         Self {
-            agents: vec![Agent::default(); agents],
+            agents: states.into_iter().map(agent).collect(),
             messages: Log::default(),
             turns: Log::default(),
             actions: Log::default(),
