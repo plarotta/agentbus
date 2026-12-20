@@ -14,7 +14,7 @@ class LifecycleEvent(BaseModel):
     """
 
     node: str
-    event: Literal["started", "stopped", "error", "init_failed"]
+    event: Literal["started", "stopped", "error", "held", "init_failed"]
     error: str | None = None
     timestamp: datetime = Field(default_factory=_utcnow)
 

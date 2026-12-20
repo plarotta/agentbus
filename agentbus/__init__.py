@@ -19,6 +19,8 @@ from agentbus.core import (
     Sink,
     SinkClosed,
 )
+from agentbus.effects import Effect
+from agentbus.errors import EffectNotDone, InDoubt
 from agentbus.gateway import GatewayNode
 from agentbus.journal import SqliteLog
 from agentbus.logging_config import node_logger, setup_logging
@@ -49,8 +51,11 @@ __all__ = [
     "BusHandle",
     "BusServer",
     "CallbackSink",
+    "Effect",
+    "EffectNotDone",
     "Envelope",
     "GatewayNode",
+    "InDoubt",
     "InMemoryLog",
     "InMemoryTransport",
     "LocalTarget",

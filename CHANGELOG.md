@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Effect ledger.** `await bus.effect(charge, {"amount": 10})` runs an action and
+  records it, so a retry or a restart never silently repeats it. An action with an
+  unknown outcome is held until `bus.mark_done()` or `bus.mark_not_done()` settles
+  it, or retried with the same idempotency key. Needs a `SqliteLog`. See
+  `docs/effects.md`.
+- **`tests/crash`** kills a payment job at every step and counts what happened. It
+  can test any implementation, in any language.
 - **Durable nodes.** `Node.durable = True` with a `SqliteLog` redelivers, after a
   restart, every message the node had not finished. Delivery is at-least-once.
 - **`Node.max_retries`** retries a failed `on_message`. Off by default.
@@ -17,6 +24,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the column when opened.
 
 ### Changed
+- Messages published while handling a message get ids derived from it, so a second
+  attempt publishes the same ids.
 - **A node that falls behind no longer loses messages.** Past `queue_size` they
   wait, compressed, in a temporary file and arrive in order. This is the new
   default topic policy, `"spill"`; `"drop-oldest"` was the old one and remains
@@ -27,12 +36,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   remote client's name needs the prefix.
 - **`Harness` no longer sends a temperature unless you set one.** It used to send
   `0.0`, which current Claude models reject.
+- **`SqliteLog` no longer waits for the disk on every publish** (SQLite
+  write-ahead logging, synced at checkpoints). A process crash still loses
+  nothing; a power cut can lose the last few messages. The journal now has `-wal`
+  and `-shm` files beside it while it is open.
+- **Draining waits for work that running handlers still publish.** Idle nodes
+  used to stop listening after 50 ms, so it was lost.
 - Anthropic's default `max_tokens` is 8192 (was 1024), because thinking counts
   towards it.
 - Oversized tool output keeps its start and end, up to `MAX_TOOL_OUTPUT_TOKENS`.
   `TRUNCATED_TOOL_OUTPUT_TOKENS` is removed.
 
 ### Fixed
+- **Idle nodes use no processor time.** Each one checked for work 20 times a
+  second, for every unit of `concurrency`.
+- **Cancelling `spin()` stops the nodes.** They kept running, for example after
+  each Apply in the dashboard.
 - **`"drop-oldest"` only evicts the topic's own messages.** It could discard a
   message from another topic that shared the node's queue.
 - **`Node.concurrency` now takes effect.** Nodes handled one message at a time

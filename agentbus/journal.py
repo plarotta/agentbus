@@ -25,6 +25,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from agentbus.contracts import TOPIC_SCHEMAS, Envelope
+from agentbus.effects import EffectLedger
 from agentbus.errors import TopicSchemaError
 from agentbus.message import Message
 from agentbus.topic import _match_pattern
@@ -78,10 +79,15 @@ class SqliteLog:
         self.schemas = TOPIC_SCHEMAS if schemas is None else schemas
         self.tail: deque[Message] = deque(maxlen=tail_maxlen)
         self._conn = sqlite3.connect(self.path)
+        # Don't wait for the disk on every publish. A crash of this process loses
+        # nothing; a power cut can lose the last few messages.
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(_SCHEMA)
         if "trace_id" not in {row[1] for row in self._conn.execute("PRAGMA table_info(journal)")}:
             self._conn.execute("ALTER TABLE journal ADD COLUMN trace_id TEXT")
         self._conn.commit()
+        self.effects = EffectLedger(self._conn)
 
     def append(self, msg: Message) -> Message:
         cur = self._conn.execute(
@@ -147,7 +153,17 @@ class SqliteLog:
         return int(row[0]) if row is not None else 0
 
     def prune(self, before_offset: int) -> int:
-        cur = self._conn.execute("DELETE FROM journal WHERE offset < ?", (before_offset,))
+        # Keep what a held message needs to run again, and actions with a key of
+        # their own, which later messages may refer to.
+        cur = self._conn.execute(
+            "DELETE FROM journal WHERE offset < ? AND offset NOT IN (SELECT offset FROM held)",
+            (before_offset,),
+        )
+        self._conn.execute(
+            "DELETE FROM effects WHERE offset < ? AND state = 'done' AND NOT custom_key "
+            "AND offset NOT IN (SELECT offset FROM held)",
+            (before_offset,),
+        )
         self._conn.commit()
         while self.tail and self.tail[0].offset is not None and self.tail[0].offset < before_offset:
             self.tail.popleft()

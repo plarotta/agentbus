@@ -32,3 +32,15 @@ class NodeInitError(AgentBusError):
 
 class CircuitBreakerOpenError(AgentBusError):
     """Operation rejected because the circuit breaker is open."""
+
+
+class EffectNotDone(AgentBusError):
+    """Raise this from an action that certainly did not happen, so it may run again."""
+
+
+class InDoubt(AgentBusError):
+    """An action may already have happened, so it was not run again."""
+
+    def __init__(self, key: str, detail: str) -> None:
+        super().__init__(detail)
+        self.key = key

@@ -51,6 +51,13 @@ def test_append_stamps_monotonic_offsets(db_path, schemas):
     log.close()
 
 
+def test_publishing_does_not_wait_for_the_disk(db_path, schemas):
+    log = SqliteLog(db_path, schemas=schemas)
+    assert log._conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    assert log._conn.execute("PRAGMA synchronous").fetchone() == (1,)  # NORMAL
+    log.close()
+
+
 def test_read_from_offset_exclusive(db_path, schemas):
     log = SqliteLog(db_path, schemas=schemas)
     for i in range(5):
