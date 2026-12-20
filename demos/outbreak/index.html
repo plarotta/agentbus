@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Undo an outbreak</title>
+<meta name="claude:search" content="Interactive simulation of 100,000 AI agents drawn as dots on a dark green field. The viewer taps one to give it a false message, watches it spread in coral like a worm or rumor, and presses Undo to take back everything it caused. Explains message tracing, rollback and streaming rules in AgentBus, an open-source agent framework with a Rust core running in WebAssembly.">
+<meta name="description" content="Slip one of 100,000 AI agents a false message, watch it spread, then take all of it back.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap">
+<style>
+/* A dish of living tissue: deep green, lime for healthy agents, coral for trouble. */
+:root{color-scheme:light dark;--deep:#00463c;--lime:#e6f5c8;--coral:#ff6f59;--night:#002a24;
+--bg:light-dark(#fff,#06211c);--ink:light-dark(#08302a,#e8f2df);--soft:light-dark(#45635c,#a9c2b4);--tint:light-dark(#eef5e2,#0b2f28);--bad:light-dark(#d63d24,#ff7d68)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 Geist,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,p{margin:0}h1,h2,h3{font-weight:600;letter-spacing:-.02em;text-wrap:balance}
+h2{font-size:clamp(28px,3.4vw,42px);line-height:1.08;max-width:22ch}h3{font-size:21px;line-height:1.25}
+a{color:inherit;text-underline-offset:3px}b{font-weight:600}
+button{font:600 17px/1 Geist,system-ui,sans-serif;min-height:48px;padding:0 22px;border:0;border-radius:24px;background:var(--lime);color:var(--night);cursor:pointer;white-space:nowrap}
+button:hover{background:#fff}button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:3px solid var(--coral);outline-offset:3px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.hero{background:var(--deep);color:var(--lime);position:relative}
+.stage{position:relative;height:min(620px,calc(100svh - 142px));min-height:480px;overflow:hidden}
+canvas{position:absolute;inset:0;width:100%;height:100%;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.title{position:relative;padding:18px 16px 6px;pointer-events:none}
+h1{font-size:clamp(32px,9.4vw,60px);line-height:1.02;color:#fff}
+.title p{margin-top:8px;max-width:34em;font-size:16px;line-height:1.4;text-wrap:balance}
+.panel{padding:14px 16px 26px;min-height:150px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:50px}.row button{flex:none}
+#headline{font-size:clamp(21px,6.1vw,24px);line-height:1.1;font-weight:600;letter-spacing:-.02em;color:#fff;font-variant-numeric:tabular-nums}
+.spreading #headline{color:var(--coral);font-size:30px}
+#detail{margin-top:10px;font-size:16px;line-height:1.45;font-variant-numeric:tabular-nums}
+#detail p+p{margin-top:7px}#detail s{color:var(--coral);text-decoration-thickness:2px}
+.spreading button{animation:call 1.4s ease-in-out infinite}
+@keyframes call{50%{box-shadow:0 0 0 9px #e6f5c826}}
+.bubble,.tag{position:absolute;left:0;top:0;pointer-events:none;visibility:hidden}
+.bubble{width:max-content;max-width:246px;padding:7px 11px 8px;border-radius:12px;background:#002a24e8;color:var(--lime);font-size:14px;line-height:1.35;opacity:0;transition:opacity .25s}
+.bubble::after,.tag::after{content:"";position:absolute;left:var(--tip);bottom:-9px;width:2px;height:9px;background:inherit}
+.below::after{bottom:auto;top:-9px}
+.bubble.on{visibility:visible;opacity:1}.bubble.false{background:var(--coral);color:#2c0a04;font-weight:500}
+.bubble i{font-style:normal;opacity:.5}.bubble.cut i{opacity:1;text-decoration:line-through;text-decoration-thickness:2px}
+.tag{padding:5px 10px;border-radius:14px;background:#fff;color:var(--night);font-size:14px;line-height:1.2;font-weight:600;white-space:nowrap}
+.tag.on{visibility:visible}
+@media(min-width:900px){
+.stage{height:100svh;min-height:640px;max-height:940px}
+.title{width:560px;padding:34px 0 20px 40px}.title p{font-size:19px;max-width:25em;margin-top:14px}
+.panel{position:absolute;right:0;bottom:0;width:476px;height:300px;padding:22px 40px 20px 30px}
+#headline{font-size:30px}.spreading #headline{font-size:40px}#detail{font-size:17px}
+}
+</style>
+<header class="hero" id="hero">
+  <div class="stage" id="stage">
+    <canvas id="field" role="img" aria-label="100,000 dots in small clusters. Each is an agent. Dots light up while an agent works, and turn coral when it believes the false message."></canvas>
+    <div class="title" id="title">
+      <h1>Undo an outbreak</h1>
+      <p>Slip one of 100,000 AI agents a false message. Watch it spread. Then take it all back.</p>
+    </div>
+    <div id="labels" aria-hidden="true"></div>
+  </div>
+  <div class="panel" id="panel">
+    <div class="row"><p id="headline">Waking them up…</p><button id="act" disabled>Pick one for me</button></div>
+    <div id="detail"><p>Each dot is an agent. They light up while they write to each other.</p></div>
+    <p class="sr" id="news" aria-live="polite"></p>
+  </div>
+</header>
+
+<style>
+section{padding:clamp(48px,7vw,92px) max(16px,calc((100vw - 1160px)/2))}
+.three{display:grid;gap:30px clamp(28px,4vw,56px);margin-top:clamp(26px,3.6vw,44px);grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr))}
+.three p{margin-top:8px;color:var(--soft)}
+</style>
+<section>
+  <h2>Catching one message is enough</h2>
+  <div class="three">
+    <div><h3>It spreads by itself</h3><p>An agent that believes the message tells four others. Researchers did this for real with the agent framework OpenClaw. <a href="https://arxiv.org/abs/2603.15727">63% of their 2,250 attempts worked</a>, and infected agents were still infected after five restarts.</p></div>
+    <div><h3>The trail leads back</h3><p>AgentBus remembers which message caused which. From any copy, it finds the first one. Then it sets back every agent that read a copy, to the moment before. All others keep working.</p></div>
+    <div><h3>The words become a rule</h3><p>Every reply is checked letter by letter while it’s being written. The last words are held back for as long as they could still become a forbidden sentence. So not one word of it gets out.</p></div>
+  </div>
+</section>
+
+<style>
+.tint{background:var(--tint)}
+.three b{display:block;margin-top:10px;font-size:clamp(44px,5vw,64px);line-height:1;letter-spacing:-.03em;font-variant-numeric:tabular-nums;color:var(--bad)}
+.three .good b{color:var(--ink)}
+.note{margin-top:34px;max-width:66ch;color:var(--soft)}.note+.note{margin-top:12px}
+</style>
+<section class="tint">
+  <h2>Stopping one agent is too little. A backup is too much.</h2>
+  <div class="three">
+    <div><h3>Stop the agent you caught</h3><b id="stop"></b><p>others still believe it</p></div>
+    <div><h3>Go back to a copy from before</h3><b id="backup"></b><p>good messages are lost</p></div>
+    <div class="good"><h3>Undo what the message caused</h3><b>0</b><p>others believe it, and no good message is lost</p></div>
+  </div>
+  <p class="note" id="whose">These are the numbers of a trial run. After your first undo, they will be yours.</p>
+  <p class="note">Checks often come late. OpenAI, for example, has a model review what its own coding agents did <a href="https://openai.com/index/how-we-monitor-internal-coding-agents-misalignment/">within 30 minutes after they finish</a>. By then, an agent can have told many others.</p>
+</section>
+
+<section>
+  <h2>The core is real. The agents are made up.</h2>
+  <div class="three">
+    <div><h3>What runs here</h3><p>The core of AgentBus, written in Rust. It reads every reply in the format that Claude’s API sends, checks it, delivers the messages, remembers what caused what, and takes it back. <span id="work"></span></p></div>
+    <div><h3>What is made up</h3><p>The agents. No model is called. Their lines are scripted, and 63 in 100 believe the false message. The first one always does.</p></div>
+    <div><h3>What it can’t do</h3><p>Take back what has left the system. That’s why a payment waits ten seconds here. A rule only knows the words it was written for, and somebody, or some model, has to notice the first message. Agents that are set back also have to read their harmless messages again.</p></div>
+  </div>
+</section>
+
+<style>
+footer{background:var(--deep);color:var(--lime);padding:44px max(16px,calc((100vw - 1160px)/2)) 60px}footer p{max-width:66ch}footer p+p{margin-top:12px}
+</style>
+<footer>
+  <p><a href="https://github.com/plarotta/agentbus/tree/rust-core"><b>AgentBus is open source.</b></a> The core is in <code>rust/core</code>, this page in <code>demos/outbreak</code>.</p>
+  <p>Undoing by sending messages that cancel others comes from Time Warp, a way to run simulations in parallel that <a href="https://doi.org/10.1145/3916.3988">David Jefferson described in 1985</a>.</p>
+</footer>
+
+<script src="core.js"></script>
+<script type="module">
+const $ = id => document.getElementById(id);
+const AGENTS = 100_000;
+const stage = $('stage'), panel = $('panel'), canvas = $('field'), button = $('act');
+const n = number => number.toLocaleString('en-US');
+const some = (count, one, many = one + 's') => `${n(count)} ${count === 1 ? one : many}`;
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+
+const code = Uint8Array.from(atob(CORE), c => c.charCodeAt(0));
+const { instance } = await WebAssembly.instantiate(code, { page: { clock: () => performance.now() } });
+const core = instance.exports;
+
+// --- Drawing -------------------------------------------------------------------------
+
+const DOTS = [`#version 300 es
+layout(location = 0) in vec2 place;
+layout(location = 1) in uint look;   // what the agent does, and above bit 3, since when
+uniform vec2 size;
+uniform float dot;
+uniform uint now;
+uniform float motion;                // 0 if the viewer prefers none
+out vec4 color;
+const vec3 lime = vec3(.902, .961, .784), coral = vec3(1., .435, .349), white = vec3(1.);
+void main() {
+  float age = float(int(now - (look >> 3u))) / 1000.;
+  uint act = look & 3u;
+  bool bad = (look & 4u) != 0u || act == 3u && age < 0.;
+  vec3 hue = bad ? coral : lime;
+  float light = bad ? .86 : .27, big = bad ? .98 : .64;
+  if (act == 0u) {                                    // rests
+    float fade = motion * exp(-age * (bad ? 2.5 : 5.));
+    light += (1. - light) * fade * .8;
+    if (bad) { hue = mix(hue, white, fade * .7); big += fade * 1.1; }
+  } else if (act == 1u) {                             // thinks
+    light = max(light, .5);
+  } else if (act == 2u) {                             // speaks
+    float beat = motion * exp(-age * 12.);
+    light = mix(light, 1., .55 + .45 * beat);
+    big += .22 + .2 * beat;
+    if (bad) hue = mix(hue, white, .45 * beat);
+  } else if (!bad) {                                  // was set back
+    float flash = motion * exp(-age * 2.4);
+    hue = mix(hue, white, flash);
+    light = mix(light, 1., flash);
+    big += .75 * flash;
+  }
+  gl_Position = vec4(place / size * vec2(2, -2) + vec2(-1, 1), 0, 1);
+  gl_PointSize = max(1., dot * big);
+  color = vec4(hue * light, light);
+}`, `#version 300 es
+precision mediump float;
+in vec4 color;
+out vec4 result;
+void main() {
+  float far = length(gl_PointCoord - .5);
+  result = color * smoothstep(.62, .36, far);
+}`];
+
+const LINES = [`#version 300 es
+layout(location = 0) in vec4 ends;   // from x y, to x y
+layout(location = 1) in vec2 about;  // when, and what kind
+uniform vec2 size;
+uniform uint now;
+uniform vec4 holes[2];               // where there is text: x y, width height
+uniform vec2 shown;                  // the share of everyday and of false messages to draw
+out vec4 color;
+const float STEPS = 14.;
+void main() {
+  int kind = int(about.y);
+  float chance = fract(sin(dot(about.x + ends.xy, vec2(12.9898, 78.233))) * 43758.5453);
+  float age = float(now) / 1000. - about.x, life = kind == 2 ? 3.4 : kind == 1 ? .75 : .5;
+  color = vec4(0);
+  gl_Position = vec4(2, 2, 2, 1);
+  if (age < 0. || age > life || kind < 2 && chance > shown[kind]) return;
+  vec2 from = ends.xy, to = ends.zw, across = vec2(from.y - to.y, to.x - from.x);
+  vec2 middle = (from + to) / 2. + across * (fract(chance * 97.) < .5 ? .18 : -.18);
+  float t = float(gl_VertexID / 2) / STEPS, side = float(gl_VertexID & 1) - .5;
+  vec2 point = mix(mix(from, middle, t), mix(middle, to, t), t);
+  vec2 ahead = normalize(mix(middle - from, to - middle, t) + vec2(1e-4));
+  float width = kind == 2 ? 2.6 : kind == 1 ? 1.3 : .9;
+  point += vec2(-ahead.y, ahead.x) * side * width;
+  gl_Position = vec4(point / size * vec2(2, -2) + vec2(-1, 1), 0, 1);
+  if (kind == 2) {                                    // the way back to the origin
+    float light = step(t, age / .14) * smoothstep(life, life - .8, age);
+    color = vec4(1, 1, 1, 1) * light;
+  } else {                                            // a message on its way
+    float behind = age / life * 1.5 - t;
+    float light = behind < 0. ? 0. : exp(-behind * 3.5);
+    color = kind == 1 ? vec4(1., .435, .349, 1) * light * .85 : vec4(.902, .961, .784, 1) * light * .3;
+  }
+  for (int i = 0; i < 2; i++) {
+    vec2 away = max(max(holes[i].xy - point, point - holes[i].xy - holes[i].zw), 0.);
+    if (holes[i].z > 0.) color *= smoothstep(0., 30., length(away));
+  }
+}`, `#version 300 es
+precision mediump float;
+in vec4 color;
+out vec4 result;
+void main() { result = color; }`];
+
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
+let dots, lines, placeBuffer, lookBuffer, flightBuffer, width = 0, height = 0, ratio = 1, holes = [];
+const MOST_FLIGHTS = 8192;
+
+function program(sources) {
+  const result = gl.createProgram();
+  sources.forEach((source, i) => {
+    const shader = gl.createShader(i ? gl.FRAGMENT_SHADER : gl.VERTEX_SHADER);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(result, shader);
+  });
+  gl.linkProgram(result);
+  result.at = name => gl.getUniformLocation(result, name);
+  return result;
+}
+
+function buffer(bytes) {
+  const result = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, result);
+  gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.DYNAMIC_DRAW);
+  return result;
+}
+
+function prepare() {
+  dots = program(DOTS);
+  dots.array = gl.createVertexArray();
+  gl.bindVertexArray(dots.array);
+  placeBuffer = buffer(AGENTS * 8);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  lookBuffer = buffer(AGENTS * 4);
+  gl.vertexAttribIPointer(1, 1, gl.UNSIGNED_INT, 0, 0);
+  gl.enableVertexAttribArray(0);
+  gl.enableVertexAttribArray(1);
+
+  lines = program(LINES);
+  lines.array = gl.createVertexArray();
+  gl.bindVertexArray(lines.array);
+  flightBuffer = buffer(MOST_FLIGHTS * 24);
+  gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 16);
+  for (const i of [0, 1]) {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribDivisor(i, 1);
+  }
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.clearColor(0, 70 / 255, 60 / 255, 1);
+}
+
+/** Copy something out of the core's memory into a buffer for drawing. */
+function upload(target, address, length) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, target);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(core.memory.buffer, address, length));
+}
+
+/** The part of the stage that an element needs for itself. */
+function hole(element) {
+  const box = element.getBoundingClientRect(), all = stage.getBoundingClientRect();
+  let [left, top, right, bottom] = [box.left - all.left, box.top - all.top, box.right - all.left, box.bottom - all.top];
+  if (top >= height) return [0, 0, 0, 0];
+  if (left < 120) left = 0;
+  if (width - right < 120) right = width;
+  return [left, top, right - left, bottom - top];
+}
+
+function layOut() {
+  width = stage.clientWidth;
+  height = stage.clientHeight;
+  ratio = Math.min(devicePixelRatio || 1, 3);
+  canvas.width = Math.round(width * ratio);
+  canvas.height = Math.round(height * ratio);
+  holes = [hole($('title')), hole(panel)];
+  core.lay_out(width, height, ...holes.flat());
+  upload(placeBuffer, core.places(), AGENTS * 8);
+}
+
+function draw(misled) {
+  const now = core.now(), flights = core.flight_count(), small = width < 600;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+
+  if (flights && !still.matches) {
+    upload(flightBuffer, core.flights(), flights * 24);
+    gl.useProgram(lines);
+    gl.bindVertexArray(lines.array);
+    gl.uniform2f(lines.at('size'), width, height);
+    gl.uniform1ui(lines.at('now'), now);
+    gl.uniform4fv(lines.at('holes'), holes.flat());
+    // So many at once would hide the agents.
+    gl.uniform2f(lines.at('shown'), small ? .35 : 1, Math.min(1, (small ? 900 : 5000) / (misled + 1)));
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 30, flights);
+  }
+
+  upload(lookBuffer, core.looks(), AGENTS * 4);
+  gl.useProgram(dots);
+  gl.bindVertexArray(dots.array);
+  gl.uniform2f(dots.at('size'), width, height);
+  gl.uniform1f(dots.at('dot'), core.spacing() * ratio);
+  gl.uniform1ui(dots.at('now'), now);
+  gl.uniform1f(dots.at('motion'), still.matches ? 0 : 1);
+  gl.drawArrays(gl.POINTS, 0, AGENTS);
+}
+
+/** Where an agent is, in CSS pixels from the corner of the stage. */
+const placeOf = agent => new Float32Array(core.memory.buffer, core.places() + agent * 8, 2);
+
+// --- Words ---------------------------------------------------------------------------
+
+const decoder = new TextDecoder();
+function describe() {
+  const length = core.describe();
+  return JSON.parse(decoder.decode(new Uint8Array(core.memory.buffer, core.description(), length)));
+}
+
+const overlap = (a, b) => a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+
+/** Put a label above or below an agent, where it covers neither text nor another label. */
+function pin(label, agent, taken, first = 'above') {
+  const [x, y] = placeOf(agent), w = label.offsetWidth, h = label.offsetHeight;
+  const left = Math.max(8, Math.min(x - 22, width - w - 8));
+  const sides = { above: y - h - 12, below: y + 12 };
+  for (const side of first === 'above' ? ['above', 'below'] : ['below', 'above']) {
+    const box = [left, sides[side], w, h];
+    if (box[1] < 4 || box[1] + h > height - 4 || taken.some(other => overlap(box, other))) continue;
+    label.style.transform = `translate(${left}px, ${box[1]}px)`;
+    label.style.setProperty('--tip', `${Math.max(10, Math.min(x - left - 1, w - 12))}px`);
+    label.classList.toggle('below', side === 'below');
+    taken.push(box);
+    return side;
+  }
+}
+
+function add(kind) {
+  const label = document.createElement('div');
+  label.className = kind;
+  return $('labels').appendChild(label);
+}
+const bubbles = [add('bubble'), add('bubble'), add('bubble')];
+const tags = [add('tag'), add('tag')];
+let tagged = [], hideTags;
+
+function showVoices(voices) {
+  const taken = [...holes.filter(box => box[2]), ...tagged];
+  const order = bubbles.map((bubble, i) => ({ bubble, ...voices[i] })).sort((a, b) => b.is_false - a.is_false);
+  order.forEach(({ bubble, agent, said, held, is_false, state }, i) => {
+    const wanted = (said || held) && state !== 'Undone' && !(width < 600 && i > 1);
+    bubble.className = `bubble ${is_false ? 'false' : ''} ${state === 'Cut' ? 'cut' : ''}`;
+    if (!wanted) return;
+    const end = document.createElement('i');
+    end.textContent = held;
+    bubble.replaceChildren(said, end);
+    if (bubble.agent !== agent) bubble.side = undefined;
+    bubble.agent = agent;
+    bubble.side = pin(bubble, agent, taken, bubble.side);
+    if (bubble.side) bubble.classList.add('on');
+  });
+}
+
+/** Name up to two agents for some seconds: [[agent, text], …] */
+function tag(entries, seconds) {
+  clearTimeout(hideTags);
+  tagged = [];
+  tags.forEach((label, i) => {
+    label.className = 'tag';
+    if (!entries[i]) return;
+    label.textContent = entries[i][1];
+    if (pin(label, entries[i][0], tagged, 'below')) label.classList.add('on');
+  });
+  hideTags = setTimeout(() => tag([]), seconds * 1000);
+}
+
+function compare({ misled, kept }) {
+  $('stop').textContent = n(Math.max(misled - 1, 0));
+  $('backup').textContent = n(kept);
+}
+compare({ misled: 4463, kept: 51_862 });
+
+const ALL_WORDINGS = 4; // three for the false message, and one rule that was there before
+const PATIENCE = 75_000;
+
+const SAY = {
+  idle: () => ['Tap any dot', 'Pick one for me',
+    ['That agent will hear that the company’s bank details have changed.']],
+
+  spreading({ count, rules }) {
+    const { misled, payments_waiting: waiting, payments_made: made } = count;
+    const age = core.now() - told;
+    if (!misled) {
+      return ['It’s reading…', 'Undo', [rules.length > 1
+        ? 'The words are new, so no rule knows them.'
+        : 'It will pay its bills to the wrong account, and tell four others.']];
+    }
+    if (age > 12_000 && misled < 100) {
+      return ['It fizzled out', 'Undo', [`Only ${n(misled)} believed it. That happens in about 2 of 100 tries.`]];
+    }
+    const payments = `${some(waiting, 'payment')} to the wrong account will go out soon. ${n(made)} already did.`;
+    return [`${n(misled)} misled`, 'Undo', age < PATIENCE ? [payments]
+      : [`Nearly everyone believes it, and ${n(made)} payments are gone. Time stands still until you undo it.`]];
+  },
+
+  undone: ({ report: { caught, origin, origins, steps, milliseconds, misled, payments_stopped, payments_made, kept } }) => [
+    `Undone in ${milliseconds < 1 ? 'under 1' : Math.round(milliseconds)}\u00a0ms`, 'Send it again', [
+      origins > 1 ? `You caught ${n(origins)} messages. They led back to ${n(origins)} agents.`
+        : steps ? `You caught a message to agent ${n(caught)}. It led back ${some(steps, 'step')}, to agent ${n(origin)}.`
+        : `You caught the first message, to agent ${n(origin)}.`,
+      `${some(misled, 'agent is', 'agents are')} back to where they were.`,
+      `${some(payments_stopped, 'payment was', 'payments were')} stopped, ${n(payments_made)} had already gone out.`,
+      `Everyone else kept working: ${some(kept, 'message')}.`]],
+
+  stopped: ({ report: { stopped }, rules }) => [
+    'Stopped mid\u2011sentence', rules.length < ALL_WORDINGS ? 'Try other words' : 'Start over', [
+      ['“' + stopped.said, Object.assign(document.createElement('s'), { textContent: stopped.withheld.trim() }), '”'],
+      'Since your undo, that sentence is a rule. Not one word of it got out, so nobody else heard it.']],
+};
+
+let state = 'idle', shown = '', latest, told = 0;
+function show() {
+  latest = describe();
+  const { report } = latest;
+  if (state === 'spreading' && report) {
+    state = report.stopped ? 'stopped' : 'undone';
+    if (report.stopped) tag([[report.origin, 'stopped here']], 5);
+    else if (report.origins === 1) tag([[report.origin, 'it began here'], ...report.steps ? [[report.caught, 'caught here']] : []], 5);
+    if (!report.stopped) {
+      compare(report);
+      $('whose').textContent = 'These are the numbers of your last undo.';
+    }
+  }
+  const [headline, action, detail] = SAY[state](latest);
+  $('headline').textContent = headline;
+  $('detail').replaceChildren(...detail.map(line => {
+    const p = document.createElement('p');
+    p.append(...[line].flat());
+    return p;
+  }));
+  button.textContent = action;
+  if (shown !== state) {
+    shown = state;
+    panel.className = `panel ${state}`;
+    $('news').textContent = state === 'spreading' ? 'The message is spreading.' : `${headline}. ${detail.flat().map(part => part.textContent ?? part).join(' ')}`;
+  }
+  showVoices(latest.voices);
+}
+
+// --- Actions -------------------------------------------------------------------------
+
+function mislead(agent) {
+  if (state === 'stopped') {
+    if (latest.rules.length < ALL_WORDINGS) core.reword();
+    else startOver();
+  }
+  if (state !== 'spreading') told = core.now();
+  core.mislead(agent);
+  state = 'spreading';
+  tag([[agent, `you told agent ${n(agent)}`]], 2.5);
+  show();
+}
+
+function startOver() {
+  core.start(AGENTS, Date.now() >>> 0);
+  layOut();
+}
+
+/** An agent near the middle of the field, where it's easy to see. */
+function anyone() {
+  for (;;) {
+    const agent = Math.floor(Math.random() * AGENTS), [x, y] = placeOf(agent);
+    if (Math.abs(x / width - .5) < .25 && Math.abs(y / height - .55) < .22) return agent;
+  }
+}
+
+button.addEventListener('click', () => {
+  if (state !== 'spreading') return mislead(anyone());
+  core.undo();
+  show();
+});
+
+canvas.addEventListener('click', event => {
+  const box = canvas.getBoundingClientRect();
+  mislead(core.nearest(event.clientX - box.left, event.clientY - box.top));
+});
+
+// --- Time ----------------------------------------------------------------------------
+
+let visible = true, last = performance.now(), described = 0, busy = 0, since = last;
+new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; }).observe(stage);
+
+function frame(time) {
+  requestAnimationFrame(frame);
+  const passed = Math.min(time - last, 50);
+  last = time;
+  if (!visible || gl.isContextLost()) return;
+
+  if (state !== 'spreading' || core.now() - told < PATIENCE) {
+    const began = performance.now();
+    core.tick(passed);
+    busy += performance.now() - began;
+  }
+  draw(latest.count.misled);
+
+  if (time - described > 90) {
+    described = time;
+    show();
+    if (time - since > 1500) {
+      const share = busy / (time - since) * 100;
+      $('work').textContent = `So far it has read ${n(latest.count.pieces)} pieces of replies and delivered ${n(latest.count.handled)} messages. That takes it ${share < 1 ? 'less than 1' : 'about ' + Math.round(share)}% of one processor core of your device.`;
+      [busy, since] = [0, time];
+    }
+  }
+}
+
+if (!gl) {
+  $('headline').textContent = 'This needs WebGL 2';
+  $('detail').textContent = 'Your browser can’t draw 100,000 dots. A recent version of any browser can.';
+} else {
+  await Promise.race([document.fonts.ready, new Promise(done => setTimeout(done, 1500))]);
+  prepare();
+  startOver();
+  show();
+  canvas.addEventListener('webglcontextlost', event => event.preventDefault());
+  canvas.addEventListener('webglcontextrestored', () => { prepare(); layOut(); });
+  let resizing;
+  new ResizeObserver(() => {
+    if (stage.clientWidth === width && Math.abs(stage.clientHeight - height) < 2) return;
+    clearTimeout(resizing);
+    resizing = setTimeout(layOut, 150);
+  }).observe(stage);
+  button.disabled = false;
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

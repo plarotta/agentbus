@@ -274,6 +274,16 @@ Config shapes live in [`docs/launch.md`](docs/launch.md); reliability details in
 
 ---
 
+## Coming: a faster core that can undo
+
+[`rust/`](rust/README.md) holds the first slice of a core written in Rust. It can take back
+a message and everything it caused, across 100,000 agents, in milliseconds, while all others
+keep working. See it in [Undo an outbreak](demos/outbreak/), a web page that runs the core,
+or let the [kill switch](rust/README.md#see-it-work) cut off a live reply from Claude in the
+middle of a sentence. It isn't connected to the Python package yet.
+
+---
+
 ## Install
 
 With [uv](https://github.com/astral-sh/uv) (recommended):

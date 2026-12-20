@@ -1,0 +1,17 @@
+[package]
+name = "outbreak"
+description = "100,000 pretend agents on the real core, for the demo page in demos/outbreak"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+agentbus-core = { path = "../core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

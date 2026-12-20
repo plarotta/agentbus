@@ -72,6 +72,7 @@ uv run agentbus chat         # launch interactive chat mode (reads ./agentbus.ya
 uv run agentbus setup        # interactive setup wizard (writes agentbus.yaml)
 uv run agentbus launch agentbus.yaml     # non-chat YAML launcher
 uv run agentbus ui                       # web dashboard: design workflows, introspect, replay
+cd rust && cargo test --release          # Rust core (also: cargo clippy --all-targets -- -D warnings, cargo fmt)
 ```
 
 `asyncio_mode = "auto"` is set in `pyproject.toml`, so async test functions do not need `@pytest.mark.asyncio`.
@@ -314,6 +315,14 @@ Phase 1–2 tests run without a `MessageBus` instance. `Topic` fan-out tests pas
 - **Tool bridge reuses the existing plumbing**: sub-agent tool calls go through `/tools/request` → `ChatToolNode` (or MCPGateway) just like the coordinator's. The spec's `tools` list filters *what the sub-agent's LLM is told about*; the actual tool node decides what runs. So `tools=["bash"]` on a sub-agent means "the LLM sees bash but nothing else" — permission policies still apply downstream.
 - **ClassVar shadowing**: `SwarmAgentNode.__init__` assigns per-instance `name`, `subscriptions`, `publications` (ClassVars on `Node`). Marked `# type: ignore[misc]` — the Node base treats them as class-level but the bus reads them via attribute access, so instance shadowing works at runtime. Same trick in `SwarmCoordinatorNode` for publications.
 - **Deferred on purpose**: peer-to-peer sub-agent communication (mesh topology), persistent per-agent sessions, streaming responses (only final-message is returned), nested swarms (a sub-agent spawning its own swarm).
+
+### Rust core
+`rust/` is a separate Cargo workspace, not connected to the Python package yet (`rust/README.md`).
+- **`core/` is sans-IO:** no I/O, no clock, no randomness, no `unsafe`. The host passes in bytes and times. Keep it that way: the tests (`tests/world`) and the browser build depend on it.
+- **`Swarm::undo` must be exact.** `tests/world/mod.rs` audits random swarms: each agent's state must follow from its live history, every live message is in exactly one place, and an undo takes back neither more nor less than the message caused. Run `cargo run --release --example worlds 1000000` after touching `swarm.rs`.
+- **A cancelled turn has no effect**, whatever its host still does: `finish` returns false and `act` returns None.
+- **`Guard` rules need a maximum length**, because a match that could go on forever would hold the reply back forever. `Guard::new` refuses others.
+- **`demos/outbreak/core.js` is generated** by `demos/outbreak/build.sh` from `rust/outbreak`. Rebuild and commit it after changing either crate, or the page runs old code.
 
 ## Key Invariants
 

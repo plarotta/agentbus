@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **The first slice of a Rust core**, in `rust/`. It can undo a message together with
+  everything it caused, across any number of agents, and stop a live reply in the
+  middle of a sentence. Not connected to the Python package yet. See
+  `rust/README.md`.
+- **`demos/outbreak`**, a web page with 100,000 pretend agents on that core. Give one a
+  false message, watch it spread, then take it all back.
 - **Agents by ID.** A node with an `agent_id()` is many agents in one. Each has its
   own message order and, with `agent_state`, its own memory, which changes exactly
   once per message even across a crash. Waiting agents take no memory. See
