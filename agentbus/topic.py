@@ -1,10 +1,10 @@
-import asyncio
 from collections import deque
 from typing import Any, Generic, Literal, TypeVar
 
 from agentbus.contracts import register_schema
 from agentbus.errors import TopicSchemaError
 from agentbus.message import Message
+from agentbus.node_queue import NodeQueue
 from agentbus.schemas.system import BackpressureEvent
 
 T = TypeVar("T")
@@ -41,7 +41,7 @@ class Topic(Generic[T]):
         *,
         retention: int = 0,
         description: str = "",
-        backpressure_policy: Literal["drop-oldest", "drop-newest"] = "drop-oldest",
+        backpressure_policy: Literal["spill", "drop-oldest", "drop-newest"] = "spill",
     ) -> None:
         if not hasattr(self.__class__, "_schema"):
             raise TypeError(
@@ -56,11 +56,11 @@ class Topic(Generic[T]):
         # topic also binds its name → schema in the global registry, so transports
         # and remote clients can validate payloads without a Topic object.
         register_schema(name, self.schema)
-        self._subscribers: dict[str, asyncio.Queue] = {}
+        self._subscribers: dict[str, NodeQueue] = {}
         # maxlen=None → unbounded deque that we never append to when retention=0
         self._buffer: deque[Message] = deque(maxlen=retention if retention > 0 else None)
 
-    def add_subscriber(self, node_name: str, queue: asyncio.Queue) -> None:
+    def add_subscriber(self, node_name: str, queue: NodeQueue) -> None:
         """Register a node's queue to receive messages published to this topic."""
         self._subscribers[node_name] = queue
 
@@ -76,7 +76,7 @@ class Topic(Generic[T]):
             )
 
     def put(self, msg: Message) -> list[BackpressureEvent]:
-        """Fan-out msg to all subscriber queues. Returns BackpressureEvents for any drops.
+        """Fan-out msg to all subscriber queues. Returns any BackpressureEvents.
 
         Does not validate the payload — the bus calls validate_payload() before put().
         The retention buffer is updated unconditionally before fan-out.
@@ -89,42 +89,40 @@ class Topic(Generic[T]):
             events.extend(self._deliver(msg, node_name, queue))
         return events
 
-    def _deliver(
-        self, msg: Message, node_name: str, queue: asyncio.Queue
-    ) -> list[BackpressureEvent]:
-        try:
+    def _deliver(self, msg: Message, node_name: str, queue: NodeQueue) -> list[BackpressureEvent]:
+        limit = queue.maxsize
+        waiting = queue.qsize()
+        if limit <= 0 or waiting < limit:
             queue.put_nowait(msg)
             return []
-        except asyncio.QueueFull:
-            pass
 
-        if self.backpressure_policy == "drop-oldest":
-            try:
-                dropped = queue.get_nowait()
-                queue.put_nowait(msg)
-                return [
-                    BackpressureEvent(
-                        topic=self.name,
-                        subscriber_node=node_name,
-                        queue_size=queue.maxsize,
-                        dropped_message_id=dropped.id,
-                        policy="drop-oldest",
-                    )
-                ]
-            except asyncio.QueueEmpty:
-                # Raced to empty between the full-check and the get; just deliver.
-                queue.put_nowait(msg)
+        dropped: Message | None = None
+        if self.backpressure_policy == "spill":
+            queue.put_nowait(msg)  # past the limit, the queue stores it on disk
+            # Report a growing backlog at the limit, then at every tenfold increase.
+            while waiting > limit and waiting % 10 == 0:
+                waiting //= 10
+            if waiting != limit:
+                return []
+        elif self.backpressure_policy == "drop-oldest":
+            # Only this topic's own messages: the queue is shared with topics
+            # that may not allow drops.
+            dropped = queue.drop_oldest(self.name)
+            queue.put_nowait(msg)
+            if dropped is None:
                 return []
         else:  # drop-newest
-            return [
-                BackpressureEvent(
-                    topic=self.name,
-                    subscriber_node=node_name,
-                    queue_size=queue.maxsize,
-                    dropped_message_id=msg.id,
-                    policy="drop-newest",
-                )
-            ]
+            dropped = msg
+
+        return [
+            BackpressureEvent(
+                topic=self.name,
+                subscriber_node=node_name,
+                queue_size=queue.qsize() if dropped is None else limit,
+                dropped_message_id=None if dropped is None else dropped.id,
+                policy=self.backpressure_policy,
+            )
+        ]
 
     def history(self, n: int | None = None) -> list[Message]:
         """Return messages from the retention buffer. Returns all if n is None."""

@@ -33,9 +33,9 @@ control flow. AgentBus moves the topology into a visible, testable graph:
   sub-agent only knows the topics it speaks—not its neighbors' implementations.
 - **Production behavior is inspectable.** Render the graph, tail any topic,
   trace a correlation ID, inspect queue pressure, or replay durable history.
-- **Reliability is structural.** Bounded queues, circuit breakers, request
-  timeouts, lifecycle events, graceful draining, and structured logs operate at
-  graph boundaries rather than as ad-hoc application code.
+- **Reliability is structural.** Queues that overflow to disk, circuit breakers,
+  request timeouts, lifecycle events, graceful draining, and structured logs
+  operate at graph boundaries rather than as ad-hoc application code.
 
 Read the [graph engineering guide](docs/graph-engineering.md) for the workflow
 and the built-in dashboard's role in it.
@@ -72,7 +72,7 @@ The consequences fall out of the design:
 
 - **Nodes** = agents, tools, gateways, observers — anything that reacts to messages.
 - **Topics** = typed channels (`Topic[InboundChat]`, `Topic[ToolRequest]`, …). The bus enforces the schema.
-- **Messages** = frozen envelopes. `source_node` is set by the bus, never by the sender — so identity can't be faked.
+- **Messages** = frozen envelopes. `source_node` is set by the bus, never by the sender, so one node can't pose as another. WebSocket clients aren't authenticated: their chosen name is marked `remote:<name>`.
 - **Bus** = the router + runtime. Owns dispatch, backpressure, retention, introspection.
 
 If you've used ROS or actor systems, this will feel familiar.
@@ -187,7 +187,8 @@ tool status, sessions, slash-command observability, permission controls, and
 sandboxed `bash` / `code_exec` tools. Run the guided setup, then start chatting:
 
 ```bash
-pip install "agentbus-graph[tui,anthropic]"  # or: openai, ollama
+# Not on PyPI yet, so install from GitHub
+pip install "agentbus-graph[tui,anthropic] @ git+https://github.com/plarotta/agentbus"  # or: openai, ollama
 agentbus setup
 agentbus chat
 ```
@@ -285,8 +286,8 @@ uv sync --extra all             # everything: tui, mcp, channels, all providers
 Or with pip:
 
 ```bash
-pip install "agentbus-graph[anthropic]"
-pip install "agentbus-graph[all]"
+pip install "agentbus-graph[anthropic] @ git+https://github.com/plarotta/agentbus"
+pip install "agentbus-graph[all] @ git+https://github.com/plarotta/agentbus"
 ```
 
 Full extras list: `anthropic`, `openai`, `ollama`, `cli`, `tui`, `mcp`, `slack`, `telegram`, `channels`, `all`.

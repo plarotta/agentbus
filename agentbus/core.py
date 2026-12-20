@@ -159,6 +159,17 @@ class LogStore(Protocol):
         ...
 
 
+@runtime_checkable
+class CursorStore(Protocol):
+    """A log that also remembers how far each durable node has got."""
+
+    def load_cursor(self, node: str) -> int | None:
+        """Offset up to which ``node`` has finished everything, None if unknown."""
+        ...
+
+    def save_cursor(self, node: str, offset: int) -> None: ...
+
+
 class InMemoryLog:
     """Volatile ``LogStore`` backed by a bounded deque — the default store.
 

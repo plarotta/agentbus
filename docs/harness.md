@@ -38,7 +38,7 @@ Harness(
     extensions: Sequence[Extension] | None = None,
     deps: HarnessDeps | None = None,
     max_iterations: int = 25,
-    temperature: float = 0.0,
+    temperature: float | None = None,
     max_tokens: int | None = None,
     stop: list[str] | None = None,
 )
@@ -56,7 +56,7 @@ pass a `provider` in production.
 | `extensions` | List of `Extension` instances applied to each pipeline stage. |
 | `deps` | Injectable deps for testing (`FakeDeps` pattern). |
 | `max_iterations` | Maximum tool-call iterations before forcing a text response. Default: 25. |
-| `temperature` | LLM sampling temperature. Default: 0.0 (deterministic). |
+| `temperature` | LLM sampling temperature. Default: `None` (not sent; some models reject it). |
 | `max_tokens` | Override the provider's default max output tokens. |
 | `stop` | List of stop sequences. |
 
@@ -213,7 +213,7 @@ class Provider(Protocol):
         self,
         messages: list[Any],
         tools: list[ToolSchema],
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         stop: list[str] | None = None,
         signal: Any | None = None,
@@ -268,6 +268,7 @@ OpenAIProvider(
     api_key: str | None = None,
     base_url: str | None = None,
     context_window: int = 128_000,
+    system_prompt: SystemPrompt | None = None,
 )
 ```
 
@@ -277,6 +278,7 @@ OpenAIProvider(
 | `api_key` | API key. Defaults to `OPENAI_API_KEY` env var. |
 | `base_url` | Override API base URL for compatible APIs (Azure, Together AI, etc.) |
 | `context_window` | Override context window size. |
+| `system_prompt` | Sent as the first `system` message. |
 
 Requires the `openai` extra: `uv sync --extra openai`.
 
@@ -409,7 +411,7 @@ harness = Harness(
 |------|-----------|-------------|
 | `on_context` | `(messages) → messages` | Before each LLM call, with the full session |
 | `on_before_llm` | `(messages, tools) → (messages, tools)` | Immediately before calling the provider |
-| `on_tool_call` | `(ToolCall) → ToolCall \| None` | Before executing each tool call. Return `None` to skip the call entirely. |
+| `on_tool_call` | `(ToolCall) → ToolCall \| None` | Before executing each tool call. Return `None` to deny it: the tool doesn't run and the model is told the call was denied. |
 | `on_tool_result` | `(ToolCall, ToolResult) → ToolResult` | After tool execution, before appending to session |
 | `on_before_compact` | `(messages) → messages` | Before the compaction check |
 | `on_response` | `(str) → str` | Before the final text response is returned |
@@ -473,16 +475,15 @@ count of the session exceeds `context_window - AUTOCOMPACT_BUFFER_TOKENS`
 from agentbus.harness.compaction import (
     AUTOCOMPACT_BUFFER_TOKENS,   # 13_000 — headroom kept for new output
     MAX_TOOL_OUTPUT_TOKENS,      # 4_000  — microcompact threshold per tool output
-    TRUNCATED_TOOL_OUTPUT_TOKENS,# 64     — microcompact truncation target
     MAX_CONSECUTIVE_COMPACT_FAILURES, # 3 — circuit breaker threshold
 )
 ```
 
 ### MicroCompact
 
-Applied after every tool result. Truncates tool outputs that exceed
-`MAX_TOOL_OUTPUT_TOKENS` tokens to `TRUNCATED_TOOL_OUTPUT_TOKENS` tokens,
-replacing the content with `[tool output truncated: N tokens -> 64 tokens]`.
+Applied after every tool result. Shortens tool outputs that exceed
+`MAX_TOOL_OUTPUT_TOKENS` tokens to that size, keeping the start and the end
+around a `[tool output truncated: N characters omitted here]` note.
 
 This is stateless and cheap — it runs synchronously without any LLM calls.
 

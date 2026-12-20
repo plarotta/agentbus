@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator
 
 from agentbus.harness import Harness
 from agentbus.harness.compaction import CompactResult
+from agentbus.harness.extensions import Extension
 from agentbus.harness.providers import Chunk, ToolSchema
 from agentbus.harness.session import Session
 from agentbus.schemas.harness import ConversationTurn, ToolCall, ToolResult
@@ -129,3 +130,38 @@ async def test_harness_forces_text_response_after_max_iterations(tmp_path):
     assert result == "forced response"
     assert len(tool_calls) == 2
     assert deps.calls[-1]["tools"] == []
+
+
+async def test_denied_tool_call_still_gets_a_result(tmp_path):
+    class DenyRm(Extension):
+        def on_tool_call(self, tool_call):
+            return None if tool_call.name == "rm" else tool_call
+
+    deps = FakeDeps(
+        [
+            [
+                Chunk(tool_call_id="a", tool_name="ls", tool_arguments="{}"),
+                Chunk(tool_call_id="b", tool_name="rm", tool_arguments="{}"),
+            ],
+            [Chunk(tool_call_id="c", tool_name="rm", tool_arguments="{}")],
+            [Chunk(text="done")],
+        ]
+    )
+    executed: list[str] = []
+
+    def execute(tool_call: ToolCall) -> ToolResult:
+        executed.append(tool_call.name)
+        return ToolResult(tool_call_id=tool_call.id, output="ok")
+
+    harness = Harness(
+        deps=deps,
+        tool_executor=execute,
+        session=Session(root_dir=tmp_path),
+        extensions=[DenyRm()],
+    )
+
+    assert await harness.run("clean up") == "done"
+    assert executed == ["ls"]
+    results = {t.tool_call_id: t.content for t in harness.session.turns if t.role == "tool_result"}
+    assert results.keys() == {"a", "b", "c"}
+    assert "denied" in results["b"]

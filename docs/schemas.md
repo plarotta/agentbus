@@ -226,15 +226,16 @@ class Heartbeat(BaseModel):
 
 ### BackpressureEvent
 
-Published to `/system/backpressure` when a subscriber queue drops a message.
+Published to `/system/backpressure` when a node falls behind or a message is
+dropped. See [Backpressure](bus.md#backpressure).
 
 ```python
 class BackpressureEvent(BaseModel):
     topic: str
     subscriber_node: str
-    queue_size: int
-    dropped_message_id: str
-    policy: Literal["drop-oldest", "drop-newest"]
+    queue_size: int                         # messages waiting
+    dropped_message_id: str | None = None   # None under "spill"
+    policy: Literal["spill", "drop-oldest", "drop-newest"]
 ```
 
 ### TelemetryEvent

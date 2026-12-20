@@ -100,6 +100,7 @@ class Envelope(BaseModel):
     source_node: str
     topic: str
     correlation_id: str | None = None
+    trace_id: str | None = None
     reply_to: str | None = None
     offset: int | None = None
     payload: dict
@@ -115,6 +116,7 @@ class Envelope(BaseModel):
             source_node=msg.source_node,
             topic=msg.topic,
             correlation_id=msg.correlation_id,
+            trace_id=msg.trace_id,
             reply_to=msg.reply_to,
             offset=msg.offset,
             payload=payload_dict,
@@ -136,6 +138,7 @@ class Envelope(BaseModel):
             source_node=self.source_node,
             topic=self.topic,
             correlation_id=self.correlation_id,
+            trace_id=self.trace_id,
             reply_to=self.reply_to,
             offset=self.offset,
             payload=model,

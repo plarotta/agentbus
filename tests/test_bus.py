@@ -389,21 +389,15 @@ async def test_fan_out_three_subscribers():
 async def test_backpressure_event_published_to_system_topic():
     bus = make_bus()
     # Small queue so it fills easily
-    t = Topic[InboundChat]("/inbound")
-    bus.register_topic(t)
+    bus.register_topic(Topic[InboundChat]("/inbound", backpressure_policy="drop-oldest"))
 
     class TightNode(Node):
         name = "tight"
         subscriptions = ["/inbound"]
         publications = []
+        queue_size = 1
 
     bus.register_node(TightNode())
-    # Replace the queue with a tiny one
-    tiny_q: asyncio.Queue = asyncio.Queue(maxsize=1)
-    bus._nodes["tight"].queue = tiny_q
-    # Re-wire the subscriber so topic sends to the tiny queue
-    t.remove_subscriber("tight")
-    t.add_subscriber("tight", tiny_q)
 
     bp_q: asyncio.Queue = asyncio.Queue()
     bus._topics["/system/backpressure"].add_subscriber("_test_", bp_q)

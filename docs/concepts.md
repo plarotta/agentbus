@@ -105,6 +105,7 @@ class Message(BaseModel, Generic[T]):
     source_node: str    # set by bus — nodes cannot forge this
     topic: str          # the topic name the message was published to
     correlation_id: str | None   # used by request/reply pattern
+    trace_id: str | None         # shared by everything one root message caused
     payload: T          # the typed payload
 ```
 
@@ -128,8 +129,9 @@ The bus validates every payload against `topic.schema` before fan-out. A
 Topics own three orthogonal features:
 - **Fan-out**: deliver a message to every subscribed node's queue
 - **Retention**: keep the last N messages in a buffer for history queries
-- **Backpressure**: when a subscriber's queue is full, drop messages according
-  to `backpressure_policy` (`"drop-oldest"` or `"drop-newest"`)
+- **Backpressure**: when a node can't keep up, `backpressure_policy` decides
+  whether further messages wait on disk (`"spill"`, the default) or some are
+  dropped (`"drop-oldest"`, `"drop-newest"`)
 
 ### Node
 
@@ -196,18 +198,19 @@ bus.publish(topic, payload)
      ├─ build Message(id, timestamp, source_node, topic, payload)
      ├─ append to topic retention buffer
      ├─ fan-out to each subscriber queue
-     │    ├─ if queue full → apply backpressure_policy
+     │    ├─ if queue_size are waiting → apply backpressure_policy
      │    └─ emit BackpressureEvent to /system/backpressure
      └─ check _pending_requests for correlation_id matches
           └─ resolve request/reply futures
 ```
 
-Inside `spin()`, each node has an independent `asyncio.Task` (`_node_loop`) that:
+Inside `spin()`, each node has `concurrency` independent
+`asyncio.Task`s (`_node_loop`; one in `"serial"` mode) that each:
 
 1. Reads from its queue
 2. Acquires the node's semaphore (respects `concurrency_mode`)
 3. Calls `on_message(msg)`
-4. Handles exceptions, updates circuit breaker
+4. On an exception, updates the circuit breaker and retries up to `max_retries` times
 5. Increments `processed` counter; checks termination conditions
 
 ---

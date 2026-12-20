@@ -4,6 +4,7 @@ import pytest
 
 from agentbus.errors import TopicSchemaError
 from agentbus.message import Message
+from agentbus.node_queue import NodeQueue
 from agentbus.schemas.common import InboundChat, ToolRequest
 from agentbus.topic import Topic
 
@@ -144,12 +145,12 @@ def test_validate_payload_error_message_contains_names():
         topic.validate_payload(ToolRequest(tool="browser"))
 
 
-# ── backpressure: drop-oldest (default) ───────────────────────────────────────
+# ── backpressure: drop-oldest ─────────────────────────────────────────────────
 
 
 def test_backpressure_drop_oldest_generates_event():
-    topic = Topic[InboundChat]("/inbound/chat")  # default policy
-    q = asyncio.Queue(maxsize=2)
+    topic = Topic[InboundChat]("/inbound/chat", backpressure_policy="drop-oldest")
+    q = NodeQueue(maxsize=2)
     topic.add_subscriber("node-a", q)
 
     msgs = [_chat_msg(str(i)) for i in range(3)]
@@ -167,8 +168,8 @@ def test_backpressure_drop_oldest_generates_event():
 
 
 def test_backpressure_drop_oldest_queue_contains_newer_messages():
-    topic = Topic[InboundChat]("/inbound/chat")
-    q = asyncio.Queue(maxsize=2)
+    topic = Topic[InboundChat]("/inbound/chat", backpressure_policy="drop-oldest")
+    q = NodeQueue(maxsize=2)
     topic.add_subscriber("n", q)
 
     msgs = [_chat_msg(str(i)) for i in range(3)]
@@ -186,7 +187,7 @@ def test_backpressure_drop_oldest_queue_contains_newer_messages():
 
 def test_backpressure_drop_newest_generates_event():
     topic = Topic[InboundChat]("/inbound/chat", backpressure_policy="drop-newest")
-    q = asyncio.Queue(maxsize=2)
+    q = NodeQueue(maxsize=2)
     topic.add_subscriber("node-a", q)
 
     msgs = [_chat_msg(str(i)) for i in range(3)]
@@ -203,7 +204,7 @@ def test_backpressure_drop_newest_generates_event():
 
 def test_backpressure_drop_newest_queue_retains_older_messages():
     topic = Topic[InboundChat]("/inbound/chat", backpressure_policy="drop-newest")
-    q = asyncio.Queue(maxsize=2)
+    q = NodeQueue(maxsize=2)
     topic.add_subscriber("n", q)
 
     msgs = [_chat_msg(str(i)) for i in range(3)]
@@ -217,8 +218,8 @@ def test_backpressure_drop_newest_queue_retains_older_messages():
 
 
 def test_backpressure_event_includes_queue_size():
-    topic = Topic[InboundChat]("/inbound/chat")
-    q = asyncio.Queue(maxsize=1)
+    topic = Topic[InboundChat]("/inbound/chat", backpressure_policy="drop-oldest")
+    q = NodeQueue(maxsize=1)
     topic.add_subscriber("n", q)
 
     topic.put(_chat_msg("0"))
@@ -228,9 +229,9 @@ def test_backpressure_event_includes_queue_size():
 
 
 def test_backpressure_only_for_full_queues():
-    topic = Topic[InboundChat]("/inbound/chat")
-    q1 = asyncio.Queue(maxsize=10)  # plenty of space
-    q2 = asyncio.Queue(maxsize=1)  # will fill
+    topic = Topic[InboundChat]("/inbound/chat", backpressure_policy="drop-oldest")
+    q1 = NodeQueue(maxsize=10)  # plenty of space
+    q2 = NodeQueue(maxsize=1)  # will fill
     topic.add_subscriber("spacious", q1)
     topic.add_subscriber("tight", q2)
 

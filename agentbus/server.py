@@ -136,7 +136,9 @@ class BusServer:
             # Bad input from a client must not take down the connection.
             logger.warning("BusServer dropping invalid publish: %s", e)
             return
-        self._target.publish(msg)
+        # The name is only a claim, so mark it: a remote client can't pose as an
+        # in-process node.
+        self._target.publish(msg.model_copy(update={"source_node": f"remote:{msg.source_node}"}))
 
     async def _writer(self, conn: Any, outbound: "asyncio.Queue[Envelope]") -> None:
         try:
