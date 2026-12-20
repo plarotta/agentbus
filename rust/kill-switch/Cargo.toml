@@ -1,0 +1,14 @@
+[package]
+name = "kill-switch"
+description = "Stops a reply from Claude in the middle of a sentence if it breaks a rule"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+agentbus-core = { path = "../core" }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }

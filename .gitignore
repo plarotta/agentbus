@@ -44,3 +44,6 @@ dist/
 # Rust sketch
 benchmarks/unlocks/rust/target/
 benchmarks/unlocks/unlocks.so
+
+# Rust
+/rust/target/
