@@ -40,3 +40,7 @@ dist/
 
 # Default generated workflow package from `agentbus ui` (per-project, not committed)
 /agentbus_workflow/
+
+# Rust sketch
+benchmarks/unlocks/rust/target/
+benchmarks/unlocks/unlocks.so
