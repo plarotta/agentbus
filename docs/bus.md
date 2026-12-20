@@ -156,6 +156,7 @@ class MyNode(Node):
     queue_size: ClassVar[int] = 100
     max_retries: ClassVar[int] = 0
     durable: ClassVar[bool] = False
+    agent_state: ClassVar[type[BaseModel] | None] = None
 ```
 
 | Attribute | Description |
@@ -168,6 +169,7 @@ class MyNode(Node):
 | `queue_size` | Messages that may wait in memory for this node before the topic's [backpressure policy](#backpressure) applies. `0` means no limit. |
 | `max_retries` | Extra attempts when `on_message` raises, with a short growing delay. Off by default, because a retry repeats any side effect the failed attempt already had. |
 | `durable` | Redeliver messages this node had not finished when the process stopped. See below. |
+| `agent_state` | What each agent remembers, for a node that is many agents in one. See [Agents by ID](agents.md). |
 
 ### Durable nodes
 

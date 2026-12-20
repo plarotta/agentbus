@@ -7,6 +7,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Agents by ID.** A node with an `agent_id()` is many agents in one. Each has its
+  own message order and, with `agent_state`, its own memory, which changes exactly
+  once per message even across a crash. Waiting agents take no memory. See
+  `docs/agents.md`.
 - **Effect ledger.** `await bus.effect(charge, {"amount": 10})` runs an action and
   records it, so a retry or a restart never silently repeats it. An action with an
   unknown outcome is held until `bus.mark_done()` or `bus.mark_not_done()` settles
@@ -24,6 +28,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the column when opened.
 
 ### Changed
+- **Registering and starting nodes no longer slows down with the square of their
+  number.** 4,000 separately named nodes took 22 s; 100,000 now take about 15 s.
+- A request that was answered before a crash returns that answer when the handler
+  runs again, instead of asking again.
 - Messages published while handling a message get ids derived from it, so a second
   attempt publishes the same ids.
 - **A node that falls behind no longer loses messages.** Past `queue_size` they

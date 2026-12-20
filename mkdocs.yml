@@ -45,6 +45,7 @@ nav:
   - Graph Engineering: graph-engineering.md
   - Reference:
     - Bus Layer: bus.md
+    - Agents by ID: agents.md
     - Actions That Don't Repeat: effects.md
     - Harness Layer: harness.md
     - Schemas: schemas.md

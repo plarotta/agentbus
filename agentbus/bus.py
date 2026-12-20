@@ -43,7 +43,7 @@ from agentbus.schemas.system import (
     LifecycleEvent,
     TelemetryEvent,
 )
-from agentbus.topic import Topic, _match_pattern
+from agentbus.topic import Topic, TopicIndex, _match_pattern
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +119,14 @@ class _BusHandle:
             raise AgentBusError("effect() can only be used while handling a message")
         return await ledger.run(attempt, fn, args, kind, key)
 
+    def state(self) -> Any:
+        attempt = self._attempt()
+        if attempt is None or attempt.state is None:
+            raise AgentBusError(
+                "state() needs agent_id() and agent_state on the node, and a message to handle"
+            )
+        return attempt.state
+
     async def request(
         self,
         topic: str,
@@ -127,9 +135,18 @@ class _BusHandle:
         *,
         timeout: float = 30.0,
     ) -> Message:
-        cid = str(uuid4())
-        future: asyncio.Future[Message] = asyncio.get_running_loop().create_future()
-        self._bus._pending_requests[(reply_on, cid)] = future
+        attempt = self._attempt()
+        cid = attempt.next_id(f"request\0{topic}") if attempt else str(uuid4())
+        # After a restart, the reply to this request may already be in the log.
+        store = self._bus._core._store
+        if attempt and isinstance(store, CursorStore):
+            reply = store.find_reply(reply_on, cid)
+            if reply is not None:
+                return reply
+        # Shared if the same message happens to be handled twice at once.
+        future: asyncio.Future[Message] = self._bus._pending_requests.setdefault(
+            (reply_on, cid), asyncio.get_running_loop().create_future()
+        )
         try:
             await self.publish(topic, payload, correlation_id=cid)
             return await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
@@ -139,8 +156,6 @@ class _BusHandle:
             ) from None
         finally:
             self._bus._pending_requests.pop((reply_on, cid), None)
-            if not future.done():
-                future.cancel()
 
     async def topic_history(self, topic: str, n: int = 10) -> list[Message]:
         t = self._bus._topics.get(topic)
@@ -202,6 +217,7 @@ class MessageBus:
         log_store: "LogStore | None" = None,
     ) -> None:
         self._topics: dict[str, Topic] = {}
+        self._topic_index = TopicIndex()
         self._nodes: dict[str, NodeHandle] = {}
         # Per-bus schema registry (topic name → model), populated by
         # register_topic. Kept bus-local rather than using the module-global
@@ -241,6 +257,7 @@ class MessageBus:
         if topic.name in self._topics:
             raise DuplicateTopicError(f"Topic {topic.name!r} is already registered")
         self._topics[topic.name] = topic
+        self._topic_index.add(topic)
         self._registry[topic.name] = topic.schema
 
     def register_node(self, node: Node) -> None:
@@ -253,9 +270,9 @@ class MessageBus:
             raise DuplicateNodeError(f"Node {node.name!r} is already registered")
 
         store = self._core._store
-        if node.durable and not isinstance(store, CursorStore):
+        if (node.durable or node.agent_state) and not isinstance(store, CursorStore):
             raise AgentBusError(
-                f"Node {node.name!r} is durable, which needs a durable log: "
+                f"Node {node.name!r} is durable or has agent_state, which needs a durable log: "
                 "pass MessageBus(log_store=SqliteLog(path))"
             )
 
@@ -267,7 +284,7 @@ class MessageBus:
 
         # Wire subscriptions — each matching topic gets a reference to this node's queue
         for pattern in node.subscriptions:
-            matching = [t for t in self._topics.values() if t.matches(pattern)]
+            matching = self._topic_index.match(pattern)
             if not matching:
                 raise UndeclaredSubscriptionError(
                     f"Node {node.name!r} subscription {pattern!r} matches no registered topics"
@@ -277,8 +294,7 @@ class MessageBus:
 
         # Validate publications — every pattern must resolve to at least one topic
         for pattern in node.publications:
-            matching = [t for t in self._topics.values() if _match_pattern(pattern, t.name)]
-            if not matching:
+            if not self._topic_index.match(pattern):
                 raise UndeclaredPublicationError(
                     f"Node {node.name!r} publication {pattern!r} matches no registered topics"
                 )
@@ -417,38 +433,65 @@ class MessageBus:
 
     # ── Message dispatch (shared by spin_once and _node_loop) ─────────────────
 
-    async def _dispatch_message(self, handle: NodeHandle, msg: Message) -> None:
+    async def _dispatch_message(self, handle: NodeHandle, msg: Message) -> bool:
+        """Handle a message, unless it has to wait for its agent. Returns which."""
         offset = msg.offset or 0
         if offset not in handle.resumed:
-            handle.in_flight.add(offset)
-            handle.last_offset = max(handle.last_offset, offset)
-        async with handle.semaphore:
-            token = set_correlation_id(msg.correlation_id)
-            trace_token = _current_trace.set(msg.trace_id)
-            try:
-                await self._handle_with_retries(handle, msg)
-                # Not reached if cancelled, so a durable node sees the message again.
-                if offset in handle.resumed:
-                    handle.resumed.discard(offset)
-                else:
-                    handle.in_flight.discard(offset)
-                    self._save_cursor(handle)
-            finally:
-                handle.messages_received += 1
-                reset_correlation_id(token)
-                _current_trace.reset(trace_token)
+            handle.take(offset)
 
-    async def _handle_with_retries(self, handle: NodeHandle, msg: Message) -> None:
+        agent: str | None = None
+        if handle.has_agents:
+            try:
+                agent = handle.node.agent_id(msg)
+            except Exception as e:
+                self._report_failure(handle, e)
+                self._finish(handle, msg, None, None)
+                return True
+        if agent is not None and not handle.agents.enter(agent, msg):
+            return False
+
+        try:
+            async with handle.semaphore:
+                token = set_correlation_id(msg.correlation_id)
+                trace_token = _current_trace.set(msg.trace_id)
+                try:
+                    # Not finished if cancelled, so a durable node sees it again.
+                    await self._handle(handle, msg, agent)
+                finally:
+                    handle.messages_received += 1
+                    reset_correlation_id(token)
+                    _current_trace.reset(trace_token)
+        finally:
+            if agent is not None:
+                following = handle.agents.leave(agent)
+                if following is not None:
+                    handle.queue.put_front(following)
+        return True
+
+    async def _handle(self, handle: NodeHandle, msg: Message, agent: str | None) -> None:
         name = handle.node.name
-        offset = msg.offset or 0
+        store = self._core._store
+        if agent is not None and isinstance(store, CursorStore):
+            if store.agents.is_finished(name, msg.id):
+                self._finish(handle, msg, None, None)
+                return
+            waiting_for = store.effects.blocking(name, agent)
+            if waiting_for is not None:  # keep the agent's messages in order
+                store.effects.hold(name, msg.offset or 0, waiting_for, agent)
+                self._finish(handle, msg, agent, None, held=True)
+                return
+
         for retry in range(handle.node.max_retries + 1):
-            attempt = Attempt(name, msg.id, offset)
+            attempt = Attempt(name, msg.id, msg.offset or 0)
             token = _current_attempt.set(attempt)
             try:
+                if handle.node.agent_state and agent is not None and isinstance(store, CursorStore):
+                    saved = store.agents.load(name, agent)
+                    attempt.state = handle.node.agent_state.model_validate_json(saved or "{}")
                 await handle.node.on_message(msg)
+                state = attempt.state.model_dump_json() if attempt.state else None
                 handle.error_breaker.record_success()
-                if offset in handle.resumed and self._effects:
-                    self._effects.release(name, offset)
+                self._finish(handle, msg, agent, state)
                 return
             except Exception as e:
                 unfinished = self._effects.unfinished(attempt) if self._effects else []
@@ -457,16 +500,18 @@ class MessageBus:
                 )
                 if not isinstance(e, InDoubt):
                     handle.errors += 1
-                    handle.error_breaker.record_failure()
+                    # One node can be thousands of agents, so don't stop them all.
+                    if agent is None:
+                        handle.error_breaker.record_failure()
                 can_retry = retry < handle.node.max_retries and not handle.error_breaker.is_open
                 if can_retry and not in_doubt:
                     logger.warning("Node %r on_message error, retrying: %s", name, e)
                     await asyncio.sleep(RETRY_BASE_DELAY * 2**retry)
                     continue
-                logger.error("Node %r on_message error: %s", name, e)
-                if self._effects and (in_doubt or unfinished):
+                held = self._effects is not None and (in_doubt or bool(unfinished))
+                if self._effects and held:
                     key = e.key if isinstance(e, InDoubt) else unfinished[0].key
-                    self._effects.hold(name, offset, key)
+                    self._effects.hold(name, msg.offset or 0, key, agent)
                     logger.warning(
                         "Node %r: message %s is held until the action %s is settled with "
                         "bus.mark_done() or bus.mark_not_done().",
@@ -474,17 +519,54 @@ class MessageBus:
                         msg.id,
                         key,
                     )
-                    event = LifecycleEvent(node=name, event="held", error=str(e))
-                else:
-                    if offset in handle.resumed and self._effects:
-                        self._effects.release(name, offset)
-                    event = LifecycleEvent(node=name, event="error", error=str(e))
-                self.publish("/system/lifecycle", event)
+                self._report_failure(handle, e, held=held)
+                self._finish(handle, msg, agent, None, held=held)
                 if handle.error_breaker.is_open:
                     handle.state = NodeState.ERROR
                 return
             finally:
                 _current_attempt.reset(token)
+
+    def _report_failure(self, handle: NodeHandle, e: Exception, *, held: bool = False) -> None:
+        name = handle.node.name
+        logger.error("Node %r on_message error: %s", name, e)
+        self.publish(
+            "/system/lifecycle",
+            LifecycleEvent(node=name, event="held" if held else "error", error=str(e)),
+        )
+
+    def _finish(
+        self,
+        handle: NodeHandle,
+        msg: Message,
+        agent: str | None,
+        state: str | None,
+        *,
+        held: bool = False,
+    ) -> None:
+        """Record that a node is done with a message, and how far it has got."""
+        offset = msg.offset or 0
+        resumed = offset in handle.resumed
+        cursor: int | None = None
+        if resumed:  # older than the cursor, which must not move back
+            handle.resumed.discard(offset)
+        else:
+            cursor = handle.finish(offset)
+            if not handle.node.durable or cursor == handle.saved_cursor:
+                cursor = None
+
+        store = self._core._store
+        if not isinstance(store, CursorStore):
+            return
+        if agent is not None and not held:
+            store.agents.finish(handle.node.name, agent, msg, state=state, cursor=cursor)
+        else:
+            if resumed and not held:
+                store.effects.release(handle.node.name, offset)
+            if cursor is not None:
+                store.save_cursor(handle.node.name, cursor)
+        if cursor is not None:
+            handle.saved_cursor = cursor
 
     # ── Actions in doubt ──────────────────────────────────────────────────────
 
@@ -520,17 +602,6 @@ class MessageBus:
                     handle.resumed.add(offset)
                     handle.queue.put_nowait(msg)
 
-    def _save_cursor(self, handle: NodeHandle) -> None:
-        """Record the offset below which a durable node has finished everything.
-
-        Queues deliver in offset order, so anything still queued is above
-        ``last_offset`` and only messages in flight can hold the cursor back.
-        """
-        store = self._core._store
-        if handle.node.durable and isinstance(store, CursorStore):
-            oldest = min(handle.in_flight, default=handle.last_offset + 1)
-            store.save_cursor(handle.node.name, oldest - 1)
-
     # ── spin_once ─────────────────────────────────────────────────────────────
 
     async def spin_once(self, timeout: float = 5.0) -> Message | None:
@@ -548,9 +619,10 @@ class MessageBus:
         # Fast path: check for immediately available messages
         for h in handles:
             try:
-                msg = h.queue.get_nowait()
-                await self._dispatch_message(h, msg)
-                return msg
+                while True:
+                    msg = h.queue.get_nowait()
+                    if await self._dispatch_message(h, msg):
+                        return msg
             except asyncio.QueueEmpty:
                 pass
 
@@ -635,9 +707,11 @@ class MessageBus:
 
                 active[0] += 1
                 try:
-                    await self._dispatch_message(handle, msg)
+                    handled = await self._dispatch_message(handle, msg)
                 finally:
                     active[0] -= 1
+                if not handled:
+                    continue
                 processed[0] += 1
 
                 if max_messages is not None and processed[0] >= max_messages:
@@ -908,13 +982,9 @@ class MessageBus:
         for handle in self._nodes.values():
             node = handle.node
             for p in node.publications:
-                for t in self._topics.values():
-                    if _match_pattern(p, t.name):
-                        node_publishers.add(t.name)
+                node_publishers.update(t.name for t in self._topic_index.match(p))
             for p in node.subscriptions:
-                for t in self._topics.values():
-                    if t.matches(p):
-                        node_subscribers.add(t.name)
+                node_subscribers.update(t.name for t in self._topic_index.match(p))
 
         for name, _topic in self._topics.items():
             if name.startswith("/system/"):
@@ -1007,7 +1077,9 @@ class MessageBus:
                     total_messages=self._total_messages,
                     messages_per_second=self._total_messages / max(uptime, 1.0),
                     node_states={n: h.state.value for n, h in self._nodes.items()},
-                    queue_depths={n: h.queue.qsize() for n, h in self._nodes.items()},
+                    queue_depths={
+                        n: h.queue.qsize() + h.agents.waiting for n, h in self._nodes.items()
+                    },
                 ),
             )
 
@@ -1048,13 +1120,11 @@ class MessageBus:
         edges: list[Edge] = []
         for h in self._nodes.values():
             for p in h.node.subscriptions:
-                for t in self._topics.values():
-                    if t.matches(p):
-                        edges.append(Edge(node=h.node.name, topic=t.name, direction="sub"))
+                for t in self._topic_index.match(p):
+                    edges.append(Edge(node=h.node.name, topic=t.name, direction="sub"))
             for p in h.node.publications:
-                for t in self._topics.values():
-                    if _match_pattern(p, t.name):
-                        edges.append(Edge(node=h.node.name, topic=t.name, direction="pub"))
+                for t in self._topic_index.match(p):
+                    edges.append(Edge(node=h.node.name, topic=t.name, direction="pub"))
         return BusGraph(nodes=node_infos, topics=topic_infos, edges=edges)
 
     def history(self, topic: str, n: int = 10) -> list[Message]:

@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, get_type_hints
 from uuid import NAMESPACE_OID, uuid5
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_json, to_jsonable_python
 
 from agentbus.errors import AgentBusError, EffectNotDone, InDoubt
@@ -51,8 +51,10 @@ CREATE TABLE IF NOT EXISTS held (
     node           TEXT NOT NULL,
     offset         INTEGER NOT NULL,
     key            TEXT NOT NULL,
+    agent          TEXT,
     PRIMARY KEY (node, offset)
 );
+CREATE INDEX IF NOT EXISTS idx_held_agent ON held(node, agent);
 """
 
 
@@ -67,6 +69,7 @@ class Attempt:
     node: str
     message_id: str
     offset: int
+    state: BaseModel | None = None
     claimed: set[str] = field(default_factory=set)
     _counts: Counter[str] = field(default_factory=Counter)
 
@@ -243,10 +246,21 @@ class EffectLedger:
 
     # ── Held messages ──────────────────────────────────────────────────────
 
-    def hold(self, node: str, offset: int, key: str) -> None:
+    def hold(self, node: str, offset: int, key: str, agent: str | None) -> None:
         """Remember to handle this message again once ``key`` is settled."""
-        self._conn.execute("INSERT OR REPLACE INTO held VALUES (?, ?, ?)", (node, offset, key))
+        self._conn.execute(
+            "INSERT OR REPLACE INTO held VALUES (?, ?, ?, ?)", (node, offset, key, agent)
+        )
         self._conn.commit()
+
+    def blocking(self, node: str, agent: str) -> str | None:
+        """Key of the unsettled action that an agent's next message must wait for."""
+        row = self._conn.execute(
+            "SELECT key FROM held WHERE node = ? AND agent = ? AND key IN "
+            "(SELECT key FROM effects WHERE state != 'done') LIMIT 1",
+            (node, agent),
+        ).fetchone()
+        return row[0] if row else None
 
     def release(self, node: str, offset: int) -> None:
         self._conn.execute("DELETE FROM held WHERE node = ? AND offset = ?", (node, offset))

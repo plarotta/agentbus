@@ -6,7 +6,7 @@ from agentbus.errors import TopicSchemaError
 from agentbus.message import Message
 from agentbus.node_queue import NodeQueue
 from agentbus.schemas.common import InboundChat, ToolRequest
-from agentbus.topic import Topic
+from agentbus.topic import Topic, TopicIndex
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -280,3 +280,44 @@ def test_matches_no_false_positive():
     topic = Topic[InboundChat]("/tools/request")
     assert topic.matches("/tools/result") is False
     assert topic.matches("/other/**") is False
+
+
+# ── index ─────────────────────────────────────────────────────────────────────
+
+
+NAMES = ["/a", "/a/b", "/a/b/c", "/a/x/c", "/b", "/b/b/b", "/a/b/c/d"]
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["/a", "/a/b", "/nope", "/*", "/a/*", "/*/b", "/a/*/c", "**", "/**", "/a/**", "/**/c"]
+    + ["/**/b/**", "/a/**/c", "/**/**", "/a/b/c/d/**", "/a/**/d/*"],
+)
+def test_index_finds_the_same_topics_as_matching_each_one(pattern):
+    topics = [Topic[InboundChat](name) for name in NAMES]
+    index = TopicIndex()
+    for topic in topics:
+        index.add(topic)
+    found = index.match(pattern)
+    assert sorted(t.name for t in found) == sorted(t.name for t in topics if t.matches(pattern))
+
+
+def test_index_does_not_look_at_unrelated_topics():
+    class Counting(str):
+        compared = 0
+
+        def __eq__(self, other):
+            Counting.compared += 1
+            return str.__eq__(self, other)
+
+        __hash__ = str.__hash__
+
+    index = TopicIndex()
+    for n in range(1000):
+        topic = Topic[InboundChat](f"/agents/{n}/in")
+        topic.name = Counting(topic.name)
+        index.add(topic)
+    Counting.compared = 0
+    assert len(index.match("/agents/7/in")) == 1
+    assert len(index.match("/agents/7/*")) == 1
+    assert Counting.compared < 10

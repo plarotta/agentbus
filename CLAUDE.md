@@ -61,7 +61,7 @@ uv sync --extra channels     # install both channel extras at once
 uv sync --extra ws           # install websockets for WebSocketTransport + BusServer
 uv sync --extra ui           # install fastapi + uvicorn for the `agentbus ui` web dashboard
 uv sync --extra all          # install all optional deps
-uv run pytest tests/ -v      # run all tests (619 passing)
+uv run pytest tests/ -v      # run all tests (646 passing)
 uv run pytest tests/test_chat.py -v      # single test file
 uv run pytest tests/test_chat.py::TestChatSession::test_headless_echo -v  # single test
 uv run ruff check .          # lint (config in pyproject.toml [tool.ruff])
@@ -97,6 +97,7 @@ agentbus/
 ├── message.py               # Message[T] frozen envelope
 ├── introspection.py         # TopicInfo, NodeInfo, BusGraph, SpinResult (dataclasses only)
 ├── errors.py                # AgentBusError hierarchy
+├── agents.py                # AgentQueues, AgentStore: many agents by ID in one node
 ├── effects.py               # EffectLedger: actions that must not silently repeat
 ├── utils.py                 # CircuitBreaker
 ├── cli.py                   # agentbus CLI — chat, topic, node, graph, launch
@@ -171,7 +172,7 @@ Every retry loop uses a `CircuitBreaker` from `utils.py`. Named constants per op
 - Node errors: `MAX_CONSECUTIVE_NODE_ERRORS = 10`
 
 ### Wildcard topic matching
-`Topic.matches(pattern)` supports two wildcards: `*` (exactly one path segment) and `**` (zero or more segments). These work at any position in the pattern, not just the final segment. Implementation: `Topic.matches()` delegates to the module-level `_match_pattern(pattern, name)`, which calls a recursive `_match_parts` helper. `_match_pattern` is also exported and used directly by `bus.py` for publication-side checks (subscriptions use `t.matches(pattern)`, publications use `_match_pattern(p, t.name)`).
+The bus finds topics through `TopicIndex` (`topic.py`), a tree with one level per path segment. Never loop over all topics per node: with one topic per node that is quadratic. `Topic.matches(pattern)` supports two wildcards: `*` (exactly one path segment) and `**` (zero or more segments). These work at any position in the pattern, not just the final segment. Implementation: `Topic.matches()` delegates to the module-level `_match_pattern(pattern, name)`, which calls a recursive `_match_parts` helper. `_match_pattern` is also used where a single name is checked, such as a publish or a log entry.
 
 ### Backpressure policy scope
 Backpressure policy is **per-topic**, not per-subscriber. `Topic(..., backpressure_policy="spill"|"drop-oldest"|"drop-newest")`, default `"spill"`. A `"block"` policy is deliberately absent: agent graphs have cycles, so blocking publishers can deadlock.
@@ -214,7 +215,7 @@ Each `NodeHandle` holds a single `NodeQueue` (`node_queue.py`, not one per subsc
 Each node gets one `_node_loop` task per message it may have in flight (`NodeHandle.max_in_flight`).
 
 ### Durable nodes
-`Node.durable = True` needs a `CursorStore` (a `LogStore` with `load_cursor`/`save_cursor`; `SqliteLog` is the only one). `register_node` queues everything after the node's saved cursor; a first registration saves the current end of the log instead. The cursor is the offset below which the node has finished everything: `min(in_flight) - 1`, which is safe because queues deliver in offset order. Delivery is at-least-once.
+`Node.durable = True` needs a `CursorStore` (a `LogStore` with `load_cursor`/`save_cursor`; `SqliteLog` is the only one). `register_node` queues everything after the node's saved cursor; a first registration saves the current end of the log instead. The cursor is the offset below which the node has finished everything (`NodeHandle.take`/`finish`, a heap, because scanning all messages in flight for each one is quadratic), which is safe because queues deliver in offset order. Delivery is at-least-once.
 
 ### Effect ledger
 `BusHandle.effect(fn, args, kind=, key=)` runs an action through `EffectLedger` (`effects.py`), whose tables live in the `SqliteLog` database. The rules are in the module docstring and `docs/effects.md`; `tests/crash/check.py` verifies them from outside the process and is the spec for any other implementation (the planned Rust core included), so change it deliberately.
@@ -222,6 +223,14 @@ Each node gets one `_node_loop` task per message it may have in flight (`NodeHan
 - **A started `write` never reruns by itself**, not even when the handler catches the exception and calls again with other arguments: `_find` returns any outstanding action of the same tool.
 - **The intent row is committed with `synchronous=FULL`** before the action runs; everything else uses the journal's `NORMAL`.
 - **Held messages** (`held` table) count as finished for the cursor. `_requeue_settled` queues them again once settled; their offsets sit in `NodeHandle.resumed` so that they never move the cursor.
+
+### Agents by ID
+A node that overrides `agent_id(msg)` is many agents in one (`agents.py`, `docs/agents.md`).
+- **`AgentQueues`** holds busy agents only. A message for a busy agent waits in that agent's line; `leave()` hands back the next one, which goes to the *front* of the node's queue so that any loop can take it. `_dispatch_message` returns False for a message that had to wait, so it isn't counted as handled.
+- **`AgentStore.finish()` is one transaction**: state, the `finished` row, the held row and the cursor. Splitting it makes a crash apply a message twice. `finished` is keyed by message id, so a message republished under the same id is skipped too.
+- **A held message blocks its agent.** Later messages for it are held on the same action, so they are requeued together, in offset order.
+- **Requests have reproducible correlation ids** when made while handling a message. `find_reply` returns an answer that is already in the log, because an agent that finished a request won't answer it twice.
+- Errors don't trip the circuit breaker of a node with agents: one outage would stop them all.
 
 ### `on_message` signature
 `Node.on_message(self, msg: Message)` takes only the message — not `(topic, msg)`. The topic is available as `msg.topic`.
