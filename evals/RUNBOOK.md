@@ -1,6 +1,6 @@
 # Runbook: reproduce two published benchmarks and compare with omega-eval
 
-Written 2026-11-15. Nothing in this file has been run, except section 0. Commands come from files in the two repositories at the pinned commits listed below. Each command block says where it came from as `path:lines`. A command that was changed is marked "Adapted:" and the change is stated. A line marked `CHECK:` is something that cannot be settled by reading files. It needs a run or an account. Each `CHECK:` is listed again in section 7.
+Written 2026-11-15; Part C added 2026-12-19. Nothing in this file has been run, except section 0. Commands come from files in the two repositories at the pinned commits listed below. Each command block says where it came from as `path:lines`. A command that was changed is marked "Adapted:" and the change is stated. A line marked `CHECK:` is something that cannot be settled by reading files. It needs a run or an account. Each `CHECK:` is listed again in section 7.
 
 Abbreviations: API = application programming interface. CMU = Carnegie Mellon University. BM25 = a keyword-ranking formula (Best Matching 25). JSON = JavaScript Object Notation. JSONL = JSON Lines (one JSON object per line). CSV = comma-separated values. TSV = tab-separated values. YAML = a configuration file format. LLM = large language model. LM = language model. SDK = software development kit. HF = Hugging Face. RPM = requests per minute. TPM = tokens per minute. GEPA = the optimizer the CMU paper uses to adapt harnesses (not needed here). `uv` = a Python package manager. LiteLLM = a Python library that sends one request format to many model providers. DSPy = a Python library for LLM programs (the CMU code builds its language models with it).
 
@@ -601,6 +601,83 @@ Mapping to omega-eval result fields:
 Fixed values: `arm` = `solo`, `model` = `gpt-oss-20b`, `harness` = `browsecomp-plus-search-agent`, `run_set` = `screening`, `settings` = `{"retriever": "bm25", "reasoning_effort": "high", "max_iterations": 100, "max_tokens": 10000, "snippet_max_tokens": 512, "k": 5, "route": "openrouter"}`. The two keys the reference match needs are `retriever` and `reasoning_effort`. As a sanity check against the paper, compare `avg_tool_stats.search` with the paper's 26.87 search calls (Table 4).
 
 ---
+
+## 4C. Part C: AgentBus as it is today on BrowseComp-Plus (Inspect AI)
+
+Part C runs AgentBus's chat graph (the planner node and a tool node on a message bus, with AgentBus's own system prompt and tool loop) on the same 830 queries, with the same search tool and the same `gpt-4.1` judge as Part B. It is the "AgentBus as it is today" arm of the evaluation plan, and its smoke test is the first end-to-end run of the evaluation pipeline: one model, one harness, one benchmark, ending in a graded row with a dollar cost.
+
+It runs through Inspect AI, not through the BrowseComp-Plus client. Every model call goes through Inspect's model layer, so Inspect records tokens per sample and the log carries everything omega-eval needs. Unlike the Part B client, a failed request shows up as a sample error in the log; it is not saved as a finished answer.
+
+What is ported from the BrowseComp-Plus repository (`evals/omega_eval/browsecomp.py`, citing `BCP` file and line for each piece): the query template `QUERY_TEMPLATE_NO_GET_DOCUMENT`, the search tool (BM25 through Pyserini, top 5 results, snippets cut to 512 tokens with the `Qwen/Qwen3-0.6B` tokenizer), the judge prompt `GRADER_TEMPLATE`, the judge-reply parsing and the judge's 1,024-token output limit. Nothing from the repository is imported at run time.
+
+What differs from Part B: the agent loop. Part B uses the repository's client for `gpt-oss-20b`; Part C uses AgentBus. The model, retriever, search settings and judge are the same, so the difference between the two accuracies is the harness. Search results reach the model as a JSON string of the same list the repository's tool returns.
+
+### C1. Install
+
+From the agentbus repository root, in a Python 3.12 or newer environment:
+
+```bash
+uv venv && source .venv/bin/activate
+uv pip install -e . -e "evals[dev,inspect,browsecomp]"
+```
+
+Java 21 is needed for Pyserini, as in B2. The query file and the index come from steps B3 and B4; note their paths in your BrowseComp-Plus clone.
+
+CHECK: `pyserini` installs and imports `LuceneSearcher` under Python 3.12 in this environment. The BrowseComp-Plus repository pins Python 3.10.
+
+Keys, as environment variables: `OPENROUTER_API_KEY` for `gpt-oss-20b` (Inspect's OpenRouter provider reads this name) and `OPENAI_API_KEY` for the `gpt-4.1` judge. The first use of the search tool downloads the `Qwen/Qwen3-0.6B` tokenizer from Hugging Face.
+
+### C2. Smoke test (5 queries)
+
+```bash
+inspect eval evals/omega_eval/browsecomp.py@browsecomp_plus \
+  --model openrouter/openai/gpt-oss-20b --reasoning-effort high \
+  -T data_path=<bcp clone>/data/browsecomp_plus_decrypted.jsonl \
+  -T index_path=<bcp clone>/indexes/bm25 \
+  -T agent=agentbus -T limit=5 \
+  --log-dir logs/agentbus-smoke
+```
+
+Check, in `inspect view` or the log:
+- all 5 samples finished without an error;
+- each sample's events show `search` tool calls with results, and a final answer with an `Exact Answer:` line;
+- each sample has a judge score and the judge's reply;
+- the model calls carry `reasoning_effort: high` in their configuration. Inspect merges the command-line setting into every call AgentBus makes; CHECK that the log shows it.
+
+Optional control at the same cost: `-T agent=react` runs Inspect's own tool loop with the same model and tool. It separates "AgentBus's loop" from "running through Inspect" if Part B and Part C disagree.
+
+### C3. Full run
+
+**STOP.** All 830 queries. The cost should be of the same order as Part B (section 1), plus AgentBus's system prompt on every call. The smoke test's token counts give a better estimate: multiply its cost by 166.
+
+```bash
+inspect eval evals/omega_eval/browsecomp.py@browsecomp_plus \
+  --model openrouter/openai/gpt-oss-20b --reasoning-effort high \
+  -T data_path=<bcp clone>/data/browsecomp_plus_decrypted.jsonl \
+  -T index_path=<bcp clone>/indexes/bm25 \
+  -T agent=agentbus \
+  --log-dir logs/agentbus-full
+```
+
+No step or message limit is set, as in the paper, which reports none. AgentBus's own loop limit applies.
+
+### C4. Load into omega-eval
+
+Task records: one per query, with `task_id` = the query id, so Part B and Part C results line up. If you already registered the Part B queries (section 5), skip this.
+
+```bash
+python -c "import json,sys; [print(json.dumps({'task_id': str(json.loads(l)['query_id']), 'benchmark': 'browsecomp-plus', 'benchmark_version': '0469490', 'grader': 'model_judge', 'split': 'screening'})) for l in open(sys.argv[1])]" <bcp clone>/data/browsecomp_plus_decrypted.jsonl > bcp_tasks.jsonl
+omega-eval registry add bcp_tasks.jsonl --registry tasks.jsonl
+```
+
+Prices: add an entry to `prices.yaml` under the model name Inspect records, `openrouter/openai/gpt-oss-20b`, with the OpenRouter price and the date you read it.
+
+```bash
+omega-eval results import-inspect logs/agentbus-full/<log file>.eval --db results.sqlite --arm agentbus --harness agentbus-chat --run-set screening --prices prices.yaml --exclude-model openai/gpt-4.1
+omega-eval report success --db results.sqlite --registry tasks.jsonl
+```
+
+`--exclude-model` keeps the judge's cost out of the arm's cost; grading is not part of the system under test. The success report shows the AgentBus row next to the Part B row for `gpt-oss-20b`.
 
 ## 5. Load results into omega-eval and read the report
 

@@ -2,14 +2,24 @@
 
 Stores benchmark task records and per-attempt results, and computes three reports:
 success rates, a check against published reference numbers, and a budget-matched
-comparison of a multi-part system against single-model runs. It does not run models or
-benchmarks. Results arrive by import (JSON Lines or an Inspect AI log).
+comparison of a multi-part system against single-model runs. Results arrive by import
+(JSON Lines, an Inspect AI log, or the Carnegie Mellon benchmark's summary file).
+
+It also holds two Inspect AI pieces for running systems on benchmarks:
+
+- `omega_eval/inspect_agentbus.py`: `agentbus_agent`, AgentBus's chat graph as an Inspect
+  agent. Its model calls go through Inspect, so Inspect records their tokens and cost.
+- `omega_eval/browsecomp.py`: `browsecomp_plus`, the BrowseComp-Plus task with its keyword
+  search tool and the paper's judge prompt. `-T agent=agentbus` runs it on AgentBus.
+
+`RUNBOOK.md` Part C gives the commands.
 
 ## Install
 
 ```
 pip install -e ".[dev]"        # add the inspect extra to import Inspect AI logs
 pip install -e ".[inspect]"
+pip install -e ".[inspect,browsecomp]" -e ..   # to run systems: adds pyserini (Java 21) and AgentBus
 ```
 
 Copy `prices.example.yaml` to `prices.yaml` and fill in prices from your provider's price

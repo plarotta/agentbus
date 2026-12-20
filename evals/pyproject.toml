@@ -10,7 +10,9 @@ requires-python = ">=3.12"
 dependencies = ["pydantic>=2.0", "pyyaml>=6.0"]
 
 [project.optional-dependencies]
-inspect = ["inspect-ai"]
+inspect = ["inspect-ai", "openai"]
+# BrowseComp-Plus keyword search; pyserini also needs a Java 21 runtime.
+browsecomp = ["pyserini", "transformers"]
 dev = ["pytest>=8.0", "ruff>=0.6.0"]
 
 [project.scripts]
