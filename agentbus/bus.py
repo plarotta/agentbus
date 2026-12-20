@@ -43,7 +43,7 @@ from agentbus.schemas.system import (
     LifecycleEvent,
     TelemetryEvent,
 )
-from agentbus.topic import Topic, _match_pattern
+from agentbus.topic import Topic, TopicIndex, _match_pattern
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +202,7 @@ class MessageBus:
         log_store: "LogStore | None" = None,
     ) -> None:
         self._topics: dict[str, Topic] = {}
+        self._topic_index = TopicIndex()
         self._nodes: dict[str, NodeHandle] = {}
         # Per-bus schema registry (topic name → model), populated by
         # register_topic. Kept bus-local rather than using the module-global
@@ -241,6 +242,7 @@ class MessageBus:
         if topic.name in self._topics:
             raise DuplicateTopicError(f"Topic {topic.name!r} is already registered")
         self._topics[topic.name] = topic
+        self._topic_index.add(topic)
         self._registry[topic.name] = topic.schema
 
     def register_node(self, node: Node) -> None:
@@ -267,7 +269,7 @@ class MessageBus:
 
         # Wire subscriptions — each matching topic gets a reference to this node's queue
         for pattern in node.subscriptions:
-            matching = [t for t in self._topics.values() if t.matches(pattern)]
+            matching = self._topic_index.match(pattern)
             if not matching:
                 raise UndeclaredSubscriptionError(
                     f"Node {node.name!r} subscription {pattern!r} matches no registered topics"
@@ -277,8 +279,7 @@ class MessageBus:
 
         # Validate publications — every pattern must resolve to at least one topic
         for pattern in node.publications:
-            matching = [t for t in self._topics.values() if _match_pattern(pattern, t.name)]
-            if not matching:
+            if not self._topic_index.match(pattern):
                 raise UndeclaredPublicationError(
                     f"Node {node.name!r} publication {pattern!r} matches no registered topics"
                 )
@@ -908,13 +909,9 @@ class MessageBus:
         for handle in self._nodes.values():
             node = handle.node
             for p in node.publications:
-                for t in self._topics.values():
-                    if _match_pattern(p, t.name):
-                        node_publishers.add(t.name)
+                node_publishers.update(t.name for t in self._topic_index.match(p))
             for p in node.subscriptions:
-                for t in self._topics.values():
-                    if t.matches(p):
-                        node_subscribers.add(t.name)
+                node_subscribers.update(t.name for t in self._topic_index.match(p))
 
         for name, _topic in self._topics.items():
             if name.startswith("/system/"):
@@ -1048,13 +1045,11 @@ class MessageBus:
         edges: list[Edge] = []
         for h in self._nodes.values():
             for p in h.node.subscriptions:
-                for t in self._topics.values():
-                    if t.matches(p):
-                        edges.append(Edge(node=h.node.name, topic=t.name, direction="sub"))
+                for t in self._topic_index.match(p):
+                    edges.append(Edge(node=h.node.name, topic=t.name, direction="sub"))
             for p in h.node.publications:
-                for t in self._topics.values():
-                    if _match_pattern(p, t.name):
-                        edges.append(Edge(node=h.node.name, topic=t.name, direction="pub"))
+                for t in self._topic_index.match(p):
+                    edges.append(Edge(node=h.node.name, topic=t.name, direction="pub"))
         return BusGraph(nodes=node_infos, topics=topic_infos, edges=edges)
 
     def history(self, topic: str, n: int = 10) -> list[Message]:

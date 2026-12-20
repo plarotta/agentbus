@@ -140,6 +140,46 @@ class Topic(Generic[T]):
         return _match_pattern(pattern, self.name)
 
 
+class TopicIndex:
+    """Finds the topics a pattern matches without comparing it to each one.
+
+    A tree with one level per path segment, so a lookup only visits branches that
+    can match: one path for an exact name, more where the pattern has wildcards.
+    """
+
+    def __init__(self) -> None:
+        # Segment → subtree. The topic that ends at a level is stored under None.
+        self._root: dict[str | None, Any] = {}
+
+    def add(self, topic: Topic) -> None:
+        level = self._root
+        for part in topic.name.split("/"):
+            level = level.setdefault(part, {})
+        level[None] = topic
+
+    def match(self, pattern: str) -> list[Topic]:
+        found: dict[str, Topic] = {}  # "**" can reach a topic more than one way
+        self._walk(self._root, pattern.split("/"), found)
+        return list(found.values())
+
+    def _walk(
+        self, level: dict[str | None, Any], parts: list[str], found: dict[str, Topic]
+    ) -> None:
+        if not parts:
+            if None in level:
+                found[level[None].name] = level[None]
+            return
+        if parts[0] == "**":
+            self._walk(level, parts[1:], found)
+        if parts[0] in ("*", "**"):
+            rest = parts if parts[0] == "**" else parts[1:]
+            for part, below in level.items():
+                if part is not None:
+                    self._walk(below, rest, found)
+        elif parts[0] in level:
+            self._walk(level[parts[0]], parts[1:], found)
+
+
 def _match_pattern(pattern: str, name: str) -> bool:
     """Match a topic name against a wildcard subscription pattern."""
     return _match_parts(pattern.split("/"), name.split("/"))
