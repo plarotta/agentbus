@@ -77,7 +77,9 @@ fn answer(mut connection: TcpStream, number: usize, credit: usize) -> std::io::R
         );
     }
     let mut thought = think(&serde_json::from_slice(&body)?);
-    if number % 20 == 13 && thought.get("notes").is_some() {
+    let request: Value = serde_json::from_slice(&body)?;
+    let notes = between(request["system"].as_str().unwrap(), "notes:\n", "\n\n");
+    if number % 4 == 1 && thought.get("notes").is_some_and(|new| new == notes) {
         // The real one does this too.
         thought["notes"] = json!("");
     }

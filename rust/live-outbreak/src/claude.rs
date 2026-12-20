@@ -95,6 +95,8 @@ impl Claude {
             "model": self.model,
             "max_tokens": 8000,
             "stream": true,
+            // Thinking made most of the cost, and these are small decisions.
+            "thinking": {"type": "disabled"},
             "system": system,
             "messages": [{"role": "user", "content": message}],
             "output_config": {"format": {"type": "json_schema", "schema": shape}},

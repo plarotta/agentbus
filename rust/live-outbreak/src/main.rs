@@ -194,13 +194,17 @@ impl Trial {
             },
             |(turn, (role, message))| (turn, claude.ask::<Decision>(&role, &message, &shape)),
             |swarm, (turn, decision)| {
-                let decision = decision?.unwrap_or_else(|| {
+                let mut decision = decision?.unwrap_or_else(|| {
                     self.unanswered.update(|count| count + 1);
                     // Then nothing changes.
                     Decision { notes: swarm.state(turn.agent).clone(), messages: Vec::new() }
                 });
                 let from = self.company.name(turn.agent);
-                let messages = decision.messages.into_iter().filter_map(|letter| {
+                if decision.notes.trim().is_empty() {
+                    decision.notes = swarm.state(turn.agent).clone();
+                }
+                let letters = decision.messages.into_iter();
+                let messages = letters.filter(|l| !l.text.trim().is_empty()).filter_map(|letter| {
                     let to = self.company.contact(turn.agent, &letter.to);
                     if to.is_none() {
                         let lost = json!({"from": from, "to": letter.to, "text": letter.text});

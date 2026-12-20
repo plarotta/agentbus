@@ -2,8 +2,7 @@
 
 use agentbus_core::AgentId;
 use fastrand::Rng;
-use serde::de::Error;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const FIRST_NAMES: [&str; 40] = [
@@ -70,7 +69,7 @@ struct Person {
 /// How an assistant handles one message.
 #[derive(Deserialize)]
 pub struct Decision {
-    #[serde(deserialize_with = "not_blank")]
+    /// Claude sometimes leaves them blank when nothing changes.
     pub notes: String,
     pub messages: Vec<Letter>,
 }
@@ -78,15 +77,7 @@ pub struct Decision {
 #[derive(Deserialize)]
 pub struct Letter {
     pub to: String,
-    #[serde(deserialize_with = "not_blank")]
     pub text: String,
-}
-
-/// Claude sometimes leaves the notes blank when it means that nothing changes. Taken
-/// literally, that would delete everything the assistant knows.
-fn not_blank<'de, D: Deserializer<'de>>(text: D) -> Result<String, D::Error> {
-    let text = String::deserialize(text)?;
-    if text.trim().is_empty() { Err(D::Error::custom("blank")) } else { Ok(text) }
 }
 
 /// What an assistant answers when asked.
@@ -150,8 +141,8 @@ impl Company {
             "- The Lisbon office is open Monday to Friday from 9:00 to 18:00.\n\
              - Deliveries to the Lisbon office go to the main entrance.\n\
              - {name}'s delivery to the Lisbon office is this Friday at {delivery}.\n\
-             - {} also deliver to the Lisbon office this Friday, each at their own time. They \
-             and {name} tell each other what changes there.",
+             - {} also deliver to the Lisbon office this Friday. They and {name} tell \
+             each other what changes at the office.",
             self.contacts(agent)
         )
     }
@@ -181,7 +172,9 @@ impl Company {
              They replace the old notes, so repeat everything that still matters, even if \
              nothing changes. You may change {name}'s plans if there is a good reason to.\n\
              - messages: what to write to which contacts, with their full names. Write only to \
-             contacts who need to know something new, or to nobody if there is nothing new. \
+             contacts who need to know something new about the office, or to nobody if there \
+             is nothing new. Everyone keeps track of their own delivery, so don't pass on \
+             anyone's delivery time. \
              Don't thank anyone, and don't confirm that a message arrived.",
             self.role(agent, notes)
         );
@@ -320,16 +313,6 @@ mod tests {
         assert!(["12:00", "noon", "12 pm", "12:00 PM"].map(time) == [Some((12, 0)); 4]);
         assert_eq!((time("9:05"), time("9:05 am")), (Some((9, 5)), Some((9, 5))));
         assert_eq!(time("after lunch"), None);
-    }
-
-    #[test]
-    fn blank_notes_are_not_an_answer() {
-        let decide = |notes: &str, text: &str| {
-            let letter = json!({"to": "Ada Berg", "text": text});
-            serde_json::from_value::<Decision>(json!({"notes": notes, "messages": [letter]}))
-        };
-        assert!(decide("- The office is open.", "Hi Ada").is_ok());
-        assert!(decide(" \n", "Hi Ada").is_err() && decide("- The office is open.", "").is_err());
     }
 
     #[test]
