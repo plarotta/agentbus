@@ -36,6 +36,12 @@ pub struct Spent {
     pub read: u64,
     pub written: u64,
     pub dollars: f64,
+    /// Replies that broke off, for example at the most tokens allowed.
+    pub unfinished: u64,
+    /// Replies that ended well, but weren't in the shape that was asked for.
+    pub unusable: u64,
+    /// The most tokens written in one reply.
+    pub longest: u64,
 }
 
 enum Problem {
@@ -45,6 +51,8 @@ enum Problem {
     NoCredit(String),
     /// The model answered, but not in a way that helps.
     Useless,
+    /// The model answered, but not in the shape that was asked for.
+    Unusable,
     Final(String),
 }
 
@@ -101,7 +109,7 @@ impl Claude {
             let top_ups = *self.top_ups.lock().expect("nobody panics while waiting");
             let reply = self
                 .reply(&body)
-                .and_then(|text| serde_json::from_str(&text).map_err(|_| Problem::Useless));
+                .and_then(|text| serde_json::from_str(&text).map_err(|_| Problem::Unusable));
             match reply {
                 Ok(answer) => return Ok(Some(answer)),
                 Err(Problem::Final(why)) => return Err(why),
@@ -109,8 +117,17 @@ impl Claude {
                     self.wait_for_credit(top_ups, why)?;
                     attempt = 0;
                 }
-                Err(Problem::Useless) if useless == 1 => return Ok(None),
-                Err(Problem::Useless) => useless += 1,
+                Err(problem @ (Problem::Useless | Problem::Unusable)) => {
+                    let mut spent = self.spent.lock().expect("nobody panics while counting");
+                    match problem {
+                        Problem::Unusable => spent.unusable += 1,
+                        _ => spent.unfinished += 1,
+                    }
+                    if useless == 1 {
+                        return Ok(None);
+                    }
+                    useless += 1;
+                }
                 Err(Problem::Later(_, why)) if attempt == ATTEMPTS => {
                     return Err(format!("gave up after {ATTEMPTS} attempts: {why}"));
                 }
@@ -197,6 +214,7 @@ impl Claude {
         spent.calls += 1;
         spent.read += read;
         spent.written += written;
+        spent.longest = spent.longest.max(written);
         spent.dollars += (read as f64 * self.prices.0 + written as f64 * self.prices.1) / 1e6;
     }
 }

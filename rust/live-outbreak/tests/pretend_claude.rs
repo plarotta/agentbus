@@ -167,6 +167,10 @@ fn stops_at_the_spending_limit() {
     let (output, folder) = run("limit", &["--limit", "0.001"], usize::MAX - 20, 0);
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success() && error.contains("the spending limit of $0.001"), "{error}");
+    let saved = fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+    assert!(saved.to_string_lossy().ends_with("-stopped.json") && error.contains("messages read"));
+    let saved: Value = serde_json::from_str(&fs::read_to_string(saved).unwrap()).unwrap();
+    assert_eq!(saved["assistants"].as_array().unwrap().len(), 50);
     fs::remove_dir_all(folder).unwrap();
 }
 

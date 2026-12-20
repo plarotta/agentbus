@@ -183,7 +183,7 @@ impl Trial {
         let (claude, shape) = (&self.claude, company::decision_shape());
         let (mut begun, mut handled) = (0, 0);
         let most = MOST_MESSAGES * self.company.size();
-        in_parallel(
+        let worked = in_parallel(
             self.parallel,
             swarm,
             |swarm| {
@@ -213,11 +213,60 @@ impl Trial {
                 self.show(&format!("{name}: {handled} messages read"));
                 Ok(())
             },
-        )?;
+        );
+        if let Err(error) = worked {
+            return Err(self.stopped(name, swarm, &error));
+        }
         if begun == most {
             println!("{name}: stopped after {most} messages, though some may be unread.");
         }
         Ok(())
+    }
+
+    /// Say how far it got, and keep everything that was said, so that a stop still
+    /// shows where the money went.
+    fn stopped(&self, name: &str, swarm: &Swarm, error: &str) -> String {
+        clear_progress();
+        let agents = 0..self.company.size() as AgentId;
+        let turns = agents.flat_map(|agent| swarm.history(agent));
+        let handled = turns.filter(|turn| !swarm.is_running(turn.id)).count();
+        let spent = self.claude.spent();
+        let mut rule = Guard::new(&[FALSE_NEWS]).expect("a valid rule");
+        let copies = false_messages(swarm, &mut rule);
+        let mut heard: Vec<_> = copies.iter().filter_map(|msg| swarm.recipient(*msg)).collect();
+        heard.sort_unstable();
+        heard.dedup();
+        let summary = format!(
+            "{error}, while {name}.\n\
+             {handled} messages read of {} sent. {} spread the false news, to {} assistants.\n\
+             {} calls, {} tokens read and {} written (at most {} in one reply): ${:.2}.\n\
+             {} replies broke off, {} weren't in the right shape, {} times no useful answer, \
+             {} messages to people who aren't contacts.",
+            swarm.messages().count(),
+            copies.len(),
+            heard.len(),
+            spent.calls,
+            spent.read,
+            spent.written,
+            spent.longest,
+            spent.dollars,
+            spent.unfinished,
+            spent.unusable,
+            self.unanswered.get(),
+            self.lost.borrow().len(),
+        );
+        let all = json!({
+            "model": self.claude.model,
+            "stopped": summary,
+            "assistants": self.describe(swarm, None),
+            "lost": *self.lost.borrow(),
+        });
+        let time = SystemTime::UNIX_EPOCH.elapsed().expect("it's after 1970").as_secs();
+        let file = format!("live-outbreak-{time}-stopped.json");
+        match fs::write(&file, all.to_string()) {
+            Ok(()) => format!("{summary}\nEverything they said so far is in {file}"),
+            Err(why) => format!("{summary}\n{file}: {why}"),
+        }
     }
 
     /// Show how far it is, in a line that the next one replaces.
@@ -247,7 +296,7 @@ impl Trial {
         let mut agents = 0..self.company.size() as AgentId;
         let mut answers = vec![None; self.company.size()];
         self.show("asking everyone what they believe");
-        in_parallel(
+        let asked = in_parallel(
             self.parallel,
             &mut answers,
             |_| {
@@ -259,8 +308,11 @@ impl Trial {
                 answers[agent as usize] = answer?;
                 Ok(())
             },
-        )?;
-        Ok(answers)
+        );
+        match asked {
+            Ok(()) => Ok(answers),
+            Err(error) => Err(self.stopped("asking everyone what they believe", swarm, &error)),
+        }
     }
 
     fn beliefs(&self, outcome: &Outcome) -> Vec<Belief> {
