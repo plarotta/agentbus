@@ -14,7 +14,7 @@
         <link rel="prev" href="../graph-engineering/">
       
       
-        <link rel="next" href="../harness/">
+        <link rel="next" href="../effects/">
       
       
         
@@ -970,6 +970,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../effects/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Actions That Don't Repeat
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../harness/" class="md-nav__link">
         
   
@@ -1763,12 +1791,14 @@ then ten times that, and so on. The bus also logs a warning the first time:</p>
 finished, in order, ahead of new ones. Good to know:</p>
 <ul>
 <li>Delivery is <strong>at-least-once</strong>. A message being handled when the process died
-  is handled again, so make its side effects safe to repeat, for example with an
-  idempotency key built from <code>msg.id</code>.</li>
+  is handled again. Run its side effects through
+  <a href="../effects/"><code>bus.effect()</code></a>, so that they don't happen twice.</li>
 <li>A node's first registration starts from the current end of the log. It does not
   replay older history.</li>
 <li>A message that still fails after <code>max_retries</code> counts as finished. The failure
   is published to <code>/system/lifecycle</code>.</li>
+<li>A crash of the process loses nothing that was published. A power cut can lose
+  the last few messages, because <code>SqliteLog</code> doesn't wait for the disk each time.</li>
 <li>Progress is stored under the node's <code>name</code>. Renaming a node starts it afresh.</li>
 <li>A topic whose policy drops messages also drops them for durable nodes.</li>
 </ul>
@@ -2069,7 +2099,7 @@ synchronous method — call it directly without <code>await</code>.</p>
 <p><strong>LifecycleEvent:</strong></p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-35-1" name="__codelineno-35-1" href="#__codelineno-35-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">LifecycleEvent</span><span class="p">(</span><span class="n">BaseModel</span><span class="p">):</span>
 <a id="__codelineno-35-2" name="__codelineno-35-2" href="#__codelineno-35-2"></a>    <span class="n">node</span><span class="p">:</span> <span class="nb">str</span>
-<a id="__codelineno-35-3" name="__codelineno-35-3" href="#__codelineno-35-3"></a>    <span class="n">event</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;started&quot;</span><span class="p">,</span> <span class="s2">&quot;stopped&quot;</span><span class="p">,</span> <span class="s2">&quot;error&quot;</span><span class="p">,</span> <span class="s2">&quot;init_failed&quot;</span><span class="p">]</span>
+<a id="__codelineno-35-3" name="__codelineno-35-3" href="#__codelineno-35-3"></a>    <span class="n">event</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">&quot;started&quot;</span><span class="p">,</span> <span class="s2">&quot;stopped&quot;</span><span class="p">,</span> <span class="s2">&quot;error&quot;</span><span class="p">,</span> <span class="s2">&quot;held&quot;</span><span class="p">,</span> <span class="s2">&quot;init_failed&quot;</span><span class="p">]</span>
 <a id="__codelineno-35-4" name="__codelineno-35-4" href="#__codelineno-35-4"></a>    <span class="n">error</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 <a id="__codelineno-35-5" name="__codelineno-35-5" href="#__codelineno-35-5"></a>    <span class="n">timestamp</span><span class="p">:</span> <span class="n">datetime</span>
 </code></pre></div>
