@@ -72,7 +72,7 @@ class SubAgentSpec:
 def _make_swarm_provider(config: ChatConfig, system_prompt: str) -> Any:
     """Provider factory that attaches a per-sub-agent system prompt.
 
-    For anthropic, the system prompt is set on the provider (the path used
+    For anthropic and openai, the system prompt is set on the provider (the path used
     by ``ChatPlannerNode``). For other providers, the prompt is attached
     best-effort via attribute assignment — if the provider doesn't carry
     system prompts, the sub-agent's prompt is prepended to the task text
@@ -106,7 +106,7 @@ def _make_swarm_provider(config: ChatConfig, system_prompt: str) -> Any:
             ) from None
         from agentbus.harness.providers.openai import OpenAIProvider
 
-        return OpenAIProvider(model=model)
+        return OpenAIProvider(model=model, system_prompt=SystemPrompt(static_prefix=system_prompt))
 
     if provider_name in ("ollama", "mlx"):
         try:

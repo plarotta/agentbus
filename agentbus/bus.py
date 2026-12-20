@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
+import heapq
 import json
 import logging
 import os
@@ -11,8 +13,9 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 from uuid import uuid4
 
-from agentbus.core import BusCore, Hook, LogStore, Sink
+from agentbus.core import BusCore, CursorStore, Hook, LogStore, Sink
 from agentbus.errors import (
+    AgentBusError,
     DuplicateNodeError,
     DuplicateTopicError,
     RequestTimeoutError,
@@ -30,6 +33,7 @@ from agentbus.introspection import (
 from agentbus.logging_config import reset_correlation_id, set_correlation_id
 from agentbus.message import Message
 from agentbus.node import Node, NodeHandle, NodeState
+from agentbus.node_queue import NodeQueue
 from agentbus.schemas.system import (
     BackpressureEvent,
     ChannelStatus,
@@ -45,6 +49,12 @@ MAX_CONSECUTIVE_NODE_ERRORS = 10
 HEARTBEAT_INTERVAL_DEFAULT = 30.0
 INIT_TIMEOUT_DEFAULT = 30.0
 MESSAGE_LOG_MAXLEN = 10_000
+RETRY_BASE_DELAY = 0.05
+
+# Trace of the message being handled, inherited by whatever the handler publishes.
+_current_trace: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "agentbus_trace_id", default=None
+)
 
 
 class _BusHandle:
@@ -178,6 +188,7 @@ class MessageBus:
         self._heartbeat_interval = heartbeat_interval
         self._pending_requests: dict[tuple[str, str], asyncio.Future] = {}
         self._publishing_backpressure = False
+        self._backlog_warned: set[tuple[str, int]] = set()
         self._socket_path = socket_path
 
         # Auto-register system topics
@@ -205,7 +216,18 @@ class MessageBus:
         if node.name in self._nodes:
             raise DuplicateNodeError(f"Node {node.name!r} is already registered")
 
-        handle = NodeHandle(node, max_errors=MAX_CONSECUTIVE_NODE_ERRORS)
+        store = self._core._store
+        if node.durable and not isinstance(store, CursorStore):
+            raise AgentBusError(
+                f"Node {node.name!r} is durable, which needs a durable log: "
+                "pass MessageBus(log_store=SqliteLog(path))"
+            )
+
+        handle = NodeHandle(
+            node,
+            queue_size=node.queue_size,
+            max_errors=MAX_CONSECUTIVE_NODE_ERRORS,
+        )
 
         # Wire subscriptions — each matching topic gets a reference to this node's queue
         for pattern in node.subscriptions:
@@ -224,6 +246,17 @@ class MessageBus:
                 raise UndeclaredPublicationError(
                     f"Node {node.name!r} publication {pattern!r} matches no registered topics"
                 )
+
+        if node.durable and isinstance(store, CursorStore):
+            cursor = store.load_cursor(node.name)
+            if cursor is None:  # first registration: start from here, not from old history
+                store.save_cursor(node.name, self.latest_offset())
+            else:
+                replays = [self.replay(from_offset=cursor, topic=p) for p in node.subscriptions]
+                for msg in heapq.merge(*replays, key=lambda m: m.offset or 0):
+                    if msg.offset != cursor:  # patterns can overlap
+                        cursor = msg.offset
+                        handle.queue.put_nowait(msg)
 
         self._nodes[node.name] = handle
 
@@ -260,6 +293,8 @@ class MessageBus:
             reply_to=reply_to,
             payload=payload,
         )
+        trace_id = _current_trace.get() or correlation_id or msg.id
+        msg = msg.model_copy(update={"trace_id": trace_id})
 
         # Core: validate (registry) → hooks → append log → transport-sink fan-out.
         final = self._core.publish(msg)
@@ -278,6 +313,18 @@ class MessageBus:
 
         events = topic.put(msg)
         self._total_messages += 1
+
+        for ev in events:
+            if (ev.subscriber_node, ev.queue_size) not in self._backlog_warned:
+                self._backlog_warned.add((ev.subscriber_node, ev.queue_size))
+                logger.warning(
+                    "Node %r is falling behind (%d messages waiting): %s.",
+                    ev.subscriber_node,
+                    ev.queue_size,
+                    "new ones wait on disk"
+                    if ev.policy == "spill"
+                    else f"dropping messages from {topic_name!r}, see /system/backpressure",
+                )
 
         # Publish backpressure events — guard against infinite recursion
         if events and not self._publishing_backpressure:
@@ -332,24 +379,55 @@ class MessageBus:
     # ── Message dispatch (shared by spin_once and _node_loop) ─────────────────
 
     async def _dispatch_message(self, handle: NodeHandle, msg: Message) -> None:
+        offset = msg.offset or 0
+        handle.in_flight.add(offset)
+        handle.last_offset = max(handle.last_offset, offset)
         async with handle.semaphore:
             token = set_correlation_id(msg.correlation_id)
+            trace_token = _current_trace.set(msg.trace_id)
             try:
-                await handle.node.on_message(msg)
-                handle.error_breaker.record_success()
-            except Exception as e:
-                handle.errors += 1
-                handle.error_breaker.record_failure()
-                logger.error("Node %r on_message error: %s", handle.node.name, e)
-                self.publish(
-                    "/system/lifecycle",
-                    LifecycleEvent(node=handle.node.name, event="error", error=str(e)),
-                )
-                if handle.error_breaker.is_open:
-                    handle.state = NodeState.ERROR
+                await self._handle_with_retries(handle, msg)
+                # Not reached if cancelled, so a durable node sees the message again.
+                handle.in_flight.discard(offset)
+                self._save_cursor(handle)
             finally:
                 handle.messages_received += 1
                 reset_correlation_id(token)
+                _current_trace.reset(trace_token)
+
+    async def _handle_with_retries(self, handle: NodeHandle, msg: Message) -> None:
+        name = handle.node.name
+        for attempt in range(handle.node.max_retries + 1):
+            try:
+                await handle.node.on_message(msg)
+                handle.error_breaker.record_success()
+                return
+            except Exception as e:
+                handle.errors += 1
+                handle.error_breaker.record_failure()
+                if attempt < handle.node.max_retries and not handle.error_breaker.is_open:
+                    logger.warning("Node %r on_message error, retrying: %s", name, e)
+                    await asyncio.sleep(RETRY_BASE_DELAY * 2**attempt)
+                    continue
+                logger.error("Node %r on_message error: %s", name, e)
+                self.publish(
+                    "/system/lifecycle",
+                    LifecycleEvent(node=name, event="error", error=str(e)),
+                )
+                if handle.error_breaker.is_open:
+                    handle.state = NodeState.ERROR
+                return
+
+    def _save_cursor(self, handle: NodeHandle) -> None:
+        """Record the offset below which a durable node has finished everything.
+
+        Queues deliver in offset order, so anything still queued is above
+        ``last_offset`` and only messages in flight can hold the cursor back.
+        """
+        store = self._core._store
+        if handle.node.durable and isinstance(store, CursorStore):
+            oldest = min(handle.in_flight, default=handle.last_offset + 1)
+            store.save_cursor(handle.node.name, oldest - 1)
 
     # ── spin_once ─────────────────────────────────────────────────────────────
 
@@ -446,7 +524,7 @@ class MessageBus:
         signals_received: list[int] = [0]  # 0 = none, 1 = graceful, 2+ = escalate
 
         async def _node_loop(handle: NodeHandle) -> None:
-            while True:
+            while handle.state != NodeState.ERROR:
                 try:
                     msg = await asyncio.wait_for(handle.queue.get(), timeout=0.05)
                 except TimeoutError:
@@ -459,9 +537,6 @@ class MessageBus:
 
                 await self._dispatch_message(handle, msg)
                 processed[0] += 1
-
-                if handle.state == NodeState.ERROR:
-                    return  # circuit breaker tripped — exit this node's loop
 
                 if max_messages is not None and processed[0] >= max_messages:
                     stop_event.set()
@@ -478,6 +553,7 @@ class MessageBus:
             asyncio.create_task(_node_loop(h))
             for h in self._nodes.values()
             if h.state == NodeState.RUNNING
+            for _ in range(h.max_in_flight)
         ]
 
         heartbeat_task = asyncio.create_task(self._heartbeat_loop())
@@ -892,7 +968,7 @@ class MessageBus:
             raise RequestTimeoutError(f"Topic {topic!r} is not registered")
 
         temp_name = f"_wait_{uuid4().hex[:8]}"
-        temp_queue: asyncio.Queue[Message] = asyncio.Queue()
+        temp_queue = NodeQueue()
         t.add_subscriber(temp_name, temp_queue)
 
         loop = asyncio.get_running_loop()
@@ -933,7 +1009,7 @@ class MessageBus:
             return
 
         temp_name = f"_echo_{uuid4().hex[:8]}"
-        temp_queue: asyncio.Queue[Message] = asyncio.Queue()
+        temp_queue = NodeQueue()
         t.add_subscriber(temp_name, temp_queue)
 
         count = 0

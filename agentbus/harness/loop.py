@@ -1,5 +1,4 @@
 import inspect
-import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -23,7 +22,7 @@ from agentbus.harness.extensions import (
     run_on_tool_call,
     run_on_tool_result,
 )
-from agentbus.harness.providers import Chunk, Provider, ToolSchema
+from agentbus.harness.providers import Chunk, Provider, ToolSchema, parse_tool_arguments
 from agentbus.harness.session import Session
 from agentbus.schemas.harness import ConversationTurn, ToolCall, ToolResult
 
@@ -51,10 +50,13 @@ class HarnessDeps(Protocol):
 class ChunkAccumulator:
     text_parts: list[str] = field(default_factory=list)
     tool_calls: dict[str, dict[str, Any]] = field(default_factory=dict)
+    provider_blocks: list[dict[str, Any]] | None = None
 
     def add(self, chunk: Chunk) -> None:
         if chunk.text:
             self.text_parts.append(chunk.text)
+        if chunk.provider_blocks:
+            self.provider_blocks = chunk.provider_blocks
 
         if chunk.tool_call_id:
             data = self.tool_calls.setdefault(
@@ -75,21 +77,11 @@ class ChunkAccumulator:
     def build_tool_calls(self) -> list[ToolCall]:
         tool_calls: list[ToolCall] = []
         for tool_call_id, data in self.tool_calls.items():
-            arguments = data.get("arguments", {})
-            if isinstance(arguments, str):
-                stripped = arguments.strip()
-                if not stripped:
-                    arguments = {}
-                else:
-                    try:
-                        arguments = json.loads(stripped)
-                    except json.JSONDecodeError:
-                        arguments = {"raw": stripped}
             tool_calls.append(
                 ToolCall(
                     id=tool_call_id,
                     name=data.get("name", ""),
-                    arguments=arguments,
+                    arguments=parse_tool_arguments(data.get("arguments")),
                 )
             )
         return tool_calls
@@ -101,6 +93,7 @@ class ChunkAccumulator:
             role="assistant",
             content=content,
             tool_calls=tool_calls or None,
+            provider_blocks=self.provider_blocks if tool_calls else None,
             token_count=estimate_tokens(content) if content else 0,
         )
 
@@ -131,6 +124,8 @@ def _as_provider_messages(turns: Sequence[ConversationTurn]) -> list[dict[str, A
             ]
         if turn.tool_call_id is not None:
             entry["tool_call_id"] = turn.tool_call_id
+        if turn.provider_blocks:
+            entry["provider_blocks"] = turn.provider_blocks
         messages.append(entry)
     return messages
 
@@ -173,7 +168,6 @@ class ProductionDeps:
         stream = self.provider.complete(
             _as_provider_messages(messages),
             [],
-            temperature=0.0,
             max_tokens=512,
         )
         parts: list[str] = []
@@ -200,7 +194,7 @@ class Harness:
         extensions: Sequence[Extension] | None = None,
         deps: HarnessDeps | None = None,
         max_iterations: int = 25,
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         stop: list[str] | None = None,
     ) -> None:
@@ -263,28 +257,29 @@ class Harness:
                 # Providers (Anthropic, OpenAI) require tool_calls in history before
                 # the corresponding tool_result turns.
                 self.session.append(response_turn)
-                executed_any = False
                 for tool_call in response_turn.tool_calls:
                     prepared_call = run_on_tool_call(tool_call, self.extensions)
                     if prepared_call is None:
-                        continue
-                    executed_any = True
-                    tool_result = await _call_tool_executor(self.tool_executor, prepared_call)
-                    tool_result = run_on_tool_result(prepared_call, tool_result, self.extensions)
-                    tool_output = tool_result.output or tool_result.error or ""
+                        # Providers reject a history where a call has no result.
+                        tool_output = f"Tool call {tool_call.name!r} was denied."
+                    else:
+                        tool_result = await _call_tool_executor(self.tool_executor, prepared_call)
+                        tool_result = run_on_tool_result(
+                            prepared_call, tool_result, self.extensions
+                        )
+                        tool_output = tool_result.output or tool_result.error or ""
                     self.session.append(
                         ConversationTurn(
                             role="tool_result",
                             content=tool_output,
-                            tool_call_id=prepared_call.id,
+                            tool_call_id=tool_call.id,
                             token_count=estimate_tokens(tool_output),
                         )
                     )
                     self.session.turns = await _maybe_await(
                         self.deps.microcompact(list(self.session.turns))
                     )
-                if executed_any:
-                    continue
+                continue
 
             response_text = run_on_response(str(response_turn.content), self.extensions)
             self.session.append(

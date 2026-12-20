@@ -42,9 +42,14 @@ CREATE TABLE IF NOT EXISTS journal (
     source_node    TEXT NOT NULL,
     correlation_id TEXT,
     reply_to       TEXT,
-    payload        TEXT NOT NULL
+    payload        TEXT NOT NULL,
+    trace_id       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_journal_topic ON journal(topic);
+CREATE TABLE IF NOT EXISTS cursors (
+    node           TEXT PRIMARY KEY,
+    offset         INTEGER NOT NULL
+);
 """
 
 
@@ -74,12 +79,15 @@ class SqliteLog:
         self.tail: deque[Message] = deque(maxlen=tail_maxlen)
         self._conn = sqlite3.connect(self.path)
         self._conn.executescript(_SCHEMA)
+        if "trace_id" not in {row[1] for row in self._conn.execute("PRAGMA table_info(journal)")}:
+            self._conn.execute("ALTER TABLE journal ADD COLUMN trace_id TEXT")
         self._conn.commit()
 
     def append(self, msg: Message) -> Message:
         cur = self._conn.execute(
-            "INSERT INTO journal(id, ts, topic, source_node, correlation_id, reply_to, payload) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO journal"
+            "(id, ts, topic, source_node, correlation_id, reply_to, payload, trace_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 msg.id,
                 msg.timestamp.isoformat(),
@@ -88,6 +96,7 @@ class SqliteLog:
                 msg.correlation_id,
                 msg.reply_to,
                 _payload_json(msg.payload),
+                msg.trace_id,
             ),
         )
         self._conn.commit()
@@ -100,12 +109,12 @@ class SqliteLog:
         self, *, from_offset: int = 0, topic: str | None = None, limit: int | None = None
     ) -> Iterator[Message]:
         cur = self._conn.execute(
-            "SELECT offset, id, ts, topic, source_node, correlation_id, reply_to, payload "
-            "FROM journal WHERE offset > ? ORDER BY offset",
+            "SELECT offset, id, ts, topic, source_node, correlation_id, reply_to, payload, "
+            "trace_id FROM journal WHERE offset > ? ORDER BY offset",
             (from_offset,),
         )
         count = 0
-        for offset, id_, ts, t, source_node, cid, reply_to, payload_json in cur:
+        for offset, id_, ts, t, source_node, cid, reply_to, payload_json, trace_id in cur:
             if topic is not None and not _match_pattern(topic, t):
                 continue
             env = Envelope(
@@ -114,6 +123,7 @@ class SqliteLog:
                 source_node=source_node,
                 topic=t,
                 correlation_id=cid,
+                trace_id=trace_id,
                 reply_to=reply_to,
                 offset=offset,
                 payload=json.loads(payload_json),
@@ -142,6 +152,14 @@ class SqliteLog:
         while self.tail and self.tail[0].offset is not None and self.tail[0].offset < before_offset:
             self.tail.popleft()
         return cur.rowcount
+
+    def load_cursor(self, node: str) -> int | None:
+        row = self._conn.execute("SELECT offset FROM cursors WHERE node = ?", (node,)).fetchone()
+        return int(row[0]) if row is not None else None
+
+    def save_cursor(self, node: str, offset: int) -> None:
+        self._conn.execute("INSERT OR REPLACE INTO cursors VALUES (?, ?)", (node, offset))
+        self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()

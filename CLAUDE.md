@@ -61,7 +61,7 @@ uv sync --extra channels     # install both channel extras at once
 uv sync --extra ws           # install websockets for WebSocketTransport + BusServer
 uv sync --extra ui           # install fastapi + uvicorn for the `agentbus ui` web dashboard
 uv sync --extra all          # install all optional deps
-uv run pytest tests/ -v      # run all tests (549 passing)
+uv run pytest tests/ -v      # run all tests (597 passing)
 uv run pytest tests/test_chat.py -v      # single test file
 uv run pytest tests/test_chat.py::TestChatSession::test_headless_echo -v  # single test
 uv run ruff check .          # lint (config in pyproject.toml [tool.ruff])
@@ -93,6 +93,7 @@ agentbus/
 ├── bus.py                   # MessageBus, _BusHandle
 ├── topic.py                 # Topic[T], retention buffer
 ├── node.py                  # Node ABC, NodeHandle, BusHandle protocol
+├── node_queue.py            # NodeQueue: waiting messages, overflow to disk
 ├── message.py               # Message[T] frozen envelope
 ├── introspection.py         # TopicInfo, NodeInfo, BusGraph, SpinResult (dataclasses only)
 ├── errors.py                # AgentBusError hierarchy
@@ -157,7 +158,7 @@ They have identical fields. The PlannerNode bridge maps between them. When impor
 Auto-registered by the bus at `__init__` — nodes never publish to these:
 - `/system/lifecycle` — `LifecycleEvent` on node state transitions
 - `/system/heartbeat` — `Heartbeat` snapshot every 30s
-- `/system/backpressure` — `BackpressureEvent` on queue overflow
+- `/system/backpressure` — `BackpressureEvent` when a node falls behind or a message is dropped
 - `/system/telemetry` — `TelemetryEvent` from the harness
 - `/system/channels` — `ChannelStatus` from multi-channel gateways
 
@@ -172,7 +173,7 @@ Every retry loop uses a `CircuitBreaker` from `utils.py`. Named constants per op
 `Topic.matches(pattern)` supports two wildcards: `*` (exactly one path segment) and `**` (zero or more segments). These work at any position in the pattern, not just the final segment. Implementation: `Topic.matches()` delegates to the module-level `_match_pattern(pattern, name)`, which calls a recursive `_match_parts` helper. `_match_pattern` is also exported and used directly by `bus.py` for publication-side checks (subscriptions use `t.matches(pattern)`, publications use `_match_pattern(p, t.name)`).
 
 ### Backpressure policy scope
-Backpressure policy is **per-topic**, not per-subscriber. `Topic(..., backpressure_policy="drop-oldest"|"drop-newest")`. The plan's `"block"` policy is not implemented.
+Backpressure policy is **per-topic**, not per-subscriber. `Topic(..., backpressure_policy="spill"|"drop-oldest"|"drop-newest")`, default `"spill"`. A `"block"` policy is deliberately absent: agent graphs have cycles, so blocking publishers can deadlock.
 
 ### NodeState naming
 `NodeState` uses `CREATED`/`STOPPED` (not `INIT`/`SHUTDOWN` as plan spec says). These name the state the node is *in*, not the transition it's *doing*. All four values: `CREATED` (initial), `RUNNING` (after on_init), `STOPPED` (after on_shutdown), `ERROR` (circuit breaker tripped).
@@ -204,10 +205,15 @@ class Topic:
 `Topic[ToolRequest]("/tools/request")` → creates a subclass with `_schema = ToolRequest`, then instantiates it.
 
 ### Unified NodeHandle queue
-Each `NodeHandle` holds a single `asyncio.Queue` (not one per subscribed topic). Default max size is `_DEFAULT_QUEUE_SIZE = 100` (defined in `node.py`). When `topic.put()` fans out, it writes the message to each subscribed node's queue. `msg.topic` in the envelope handles routing in `on_message`. `Topic.add_subscriber(node_name, queue)` receives the queue reference from the NodeHandle.
+Each `NodeHandle` holds a single `NodeQueue` (`node_queue.py`, not one per subscribed topic). It never fills up: `maxsize` caps the messages held in memory, and the rest wait, pickled and compressed, in a temporary SQLite database that is closed once the node catches up. Default `maxsize` is `_DEFAULT_QUEUE_SIZE = 100` (defined in `node.py`). When `topic.put()` fans out, it writes the message to each subscribed node's queue. `msg.topic` in the envelope handles routing in `on_message`. `Topic.add_subscriber(node_name, queue)` receives the queue reference from the NodeHandle.
 
 ### concurrency_mode
 `Node.concurrency_mode: Literal["parallel", "serial"] = "parallel"`. When `"serial"`, the bus creates `Semaphore(1)` regardless of `node.concurrency`. Use `"serial"` for nodes that mutate filesystem or system state.
+
+Each node gets one `_node_loop` task per message it may have in flight (`NodeHandle.max_in_flight`).
+
+### Durable nodes
+`Node.durable = True` needs a `CursorStore` (a `LogStore` with `load_cursor`/`save_cursor`; `SqliteLog` is the only one). `register_node` queues everything after the node's saved cursor; a first registration saves the current end of the log instead. The cursor is the offset below which the node has finished everything: `min(in_flight) - 1`, which is safe because queues deliver in offset order. Delivery is at-least-once.
 
 ### `on_message` signature
 `Node.on_message(self, msg: Message)` takes only the message — not `(topic, msg)`. The topic is available as `msg.topic`.
@@ -286,7 +292,7 @@ Phase 1–2 tests run without a `MessageBus` instance. `Topic` fan-out tests pas
 - **`register_swarm(bus, specs, config, *, timeout_s, provider)`**: the single public entry point. Registers the topic pair per spec, instantiates one `SwarmAgentNode` per spec, registers a single `SwarmCoordinatorNode`, and returns the `ToolSchema` the caller passes to its coordinator planner as `extra_tools=[...]`. Must be called *before* `bus.spin()`. `provider` is a test hook — production callers leave it `None`.
 - **Correlation-ID preservation is the critical invariant**: `SwarmAgentNode` publishes its `OutboundChat` with `correlation_id=msg.correlation_id`. That is what unblocks the coordinator's `bus.request(...)` future on `/swarm/<name>/outbound`. Without it, dispatches hang until timeout.
 - **Silent-drop pattern**: `SwarmCoordinatorNode` subscribes to `/tools/request` alongside `ChatToolNode` / `MCPGatewayNode` / `MemoryNode`; it ignores any request where `tool != "dispatch_subagent"`. Validation errors (unknown agent, empty task) surface as `ToolResult.error`, not exceptions — the coordinator LLM sees them as tool failures and can recover.
-- **Provider system prompts**: `_make_swarm_provider` builds a provider per sub-agent with the spec's system prompt. Anthropic gets it via `SystemPrompt(static_prefix=...)`. For providers without a `system_prompt` attribute (ollama/openai in their current form), the prompt is prepended to the task text at dispatch time (gated on `self._prepend_system_prompt`).
+- **Provider system prompts**: `_make_swarm_provider` builds a provider per sub-agent with the spec's system prompt. Anthropic and OpenAI get it via `SystemPrompt(static_prefix=...)`. For providers without a `system_prompt` attribute (ollama), the prompt is prepended to the task text at dispatch time (gated on `self._prepend_system_prompt`).
 - **Tool bridge reuses the existing plumbing**: sub-agent tool calls go through `/tools/request` → `ChatToolNode` (or MCPGateway) just like the coordinator's. The spec's `tools` list filters *what the sub-agent's LLM is told about*; the actual tool node decides what runs. So `tools=["bash"]` on a sub-agent means "the LLM sees bash but nothing else" — permission policies still apply downstream.
 - **ClassVar shadowing**: `SwarmAgentNode.__init__` assigns per-instance `name`, `subscriptions`, `publications` (ClassVars on `Node`). Marked `# type: ignore[misc]` — the Node base treats them as class-level but the bus reads them via attribute access, so instance shadowing works at runtime. Same trick in `SwarmCoordinatorNode` for publications.
 - **Deferred on purpose**: peer-to-peer sub-agent communication (mesh topology), persistent per-agent sessions, streaming responses (only final-message is returned), nested swarms (a sub-agent spawning its own swarm).
@@ -296,7 +302,9 @@ Phase 1–2 tests run without a `MessageBus` instance. `Topic` fan-out tests pas
 - `source_node` on a `Message` is always set by the bus, never by the node
 - Publishing to a topic not in a node's `publications` raises `UndeclaredPublicationError`
 - Publishing a payload that doesn't match the topic's schema raises `TopicSchemaError`
-- `on_message` exceptions never crash the node — caught, logged, published to `/system/lifecycle`
+- `on_message` exceptions never crash the node — caught, retried up to `Node.max_retries` (default 0), logged, published to `/system/lifecycle`
+- `trace_id` is stamped by `MessageBus.publish` from a contextvar set in `_dispatch_message`; `correlation_id` only matches replies to requests
+- Publishes arriving through `BusServer` are stamped `source_node="remote:<name>"`; the name is unauthenticated
 - The harness has zero imports from the bus layer — bridge is always via callback
 - `spin_once()` is the primary testing primitive
 
@@ -351,7 +359,7 @@ Integration points:
 - **Known-benign log filter**: `_ChatBusFilter` is installed on `agentbus.bus` logger during `ChatSession.run()` to suppress "no publishers" (for `/inbound`, which the runner publishes directly) and "no subscribers" (for `/tools/result`, which uses pending futures). Removed in `finally`.
 - **I/O modes**, selected at `_run_inner`: headless stdin/stdout (always available), verbose headless (prints `↳ tool_name` lines from `/planning/status`), and the prompt_toolkit + rich TUI (only when stdout is a TTY AND both `prompt_toolkit` and `rich` are importable AND `--headless` is not set). TUI lives in `chat/_tui.py` — a non-fullscreen shell (normal scrollback preserved) with persistent input history, a bottom toolbar, inline `↳ tool_name` dim lines, and markdown-rendered responses. Test files mock it out.
 - **Session persistence**: `Session` objects at `~/.agentbus/sessions/<uuid>/main.json`. Resume with `agentbus chat --session <id>`. `_cmd_session_list` reads from `DEFAULT_SESSION_ROOT` in `harness/session.py`.
-- **Slash commands**: parsed by `chat/_commands.py::handle_command`. Returns a `CommandResult` with fields `output`, `quit`, `inspect_toggle` (TUI-only signal), `error`. New commands should return `CommandResult`, never print directly — the runner/TUI owns the output surface. `/trace` walks `bus._message_log` by `correlation_id`; `/usage` aggregates `session.turns[].token_count` by role.
+- **Slash commands**: parsed by `chat/_commands.py::handle_command`. Returns a `CommandResult` with fields `output`, `quit`, `inspect_toggle` (TUI-only signal), `error`. New commands should return `CommandResult`, never print directly — the runner/TUI owns the output surface. `/trace` walks `bus._message_log` by `trace_id`; `/usage` aggregates `session.turns[].token_count` by role.
 - **Tool definitions** live in `chat/_tools.py::TOOL_SCHEMAS` (LLM-facing JSON schema) and `TOOL_HANDLERS` (async handlers). Adding a tool requires an entry in both dicts plus listing its name in `ChatConfig.tools`.
 - **Tool permissions** live in `chat/_permissions.py`. `PermissionPolicy.check(tool, params)` returns a `PermissionCheck(decision, reason)` where `decision` is one of `"allow" | "deny" | "approval_required"`. Deny rules short-circuit before approval prompts, so `mode: approval_required` + `deny_commands: ["rm"]` on `bash` is safe. File path rules always `expanduser().resolve()` both the target and the rule root before comparison, so `foo/../../etc/passwd` can't escape an `allow_paths` allowlist. `ChatToolNode` takes `permissions=` and `approval_callback=` kwargs; the callback signature is `(tool: str, params: dict, reason: str) -> Awaitable[bool]` and is called only when a check returns `approval_required`. Any exception from the callback fails closed (treated as denial). The stdin-based prompt in `ChatSession._make_approval_callback` only wires up in `headless` mode with `_is_terminal()` — TUI mode passes `None`, so gated tools are denied until a modal dialog is added.
 - **Tool sandbox** lives in `chat/_sandbox.py`. `SandboxConfig` defaults to subprocess backend with `cpu_seconds=30`, `memory_mb=512`, `max_output_bytes=262144`. `build_sandbox(config)` picks `SubprocessSandbox` (default) or `DockerSandbox` (opt-in). Sandbox is **on by default** — a missing `sandbox:` block still gets conservative limits. Only `bash` and `code_exec` are sandboxed (tracked in `_tools.py::_SANDBOXED_TOOLS`); `file_read` / `file_write` rely on permissions alone since sandboxing file I/O would defeat its purpose. Ordering: `permissions.check()` runs *before* sandbox dispatch, so a denied command never reaches a child process. Subprocess backend specifics: `_preexec_limits` imports `resource` inside the closure (Windows-safe), applies `RLIMIT_CPU` and `RLIMIT_AS` (swallowing `ValueError/OSError` because macOS's `RLIMIT_AS` is unreliable — prefer Docker on Darwin for real memory isolation), and calls `os.setsid()` so timeout can `os.killpg(os.getpgid(proc.pid), 9)` the whole process group. Env is scrubbed to `DEFAULT_ENV_ALLOWLIST = ("PATH","HOME","LANG","LC_ALL","TERM")` plus `env_passthrough`. Workdir defaults to a per-invocation `tempfile.mkdtemp(prefix="agentbus-sandbox-")` that is `shutil.rmtree`'d in `finally`. Docker backend: `DockerSandbox.__init__` raises `RuntimeError` if `shutil.which("docker")` is `None`; argv wires `--rm --read-only --memory --cpus -v host:/workspace:rw -w /workspace` plus `--network none` unless `network: true`. Timeout cushion is `timeout + 2s` (container startup overhead).

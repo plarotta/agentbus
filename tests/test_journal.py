@@ -1,5 +1,6 @@
 """Tests for the durable SQLite journal (LogStore)."""
 
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -134,4 +135,24 @@ def test_buscore_with_durable_store(db_path, schemas):
     core.publish(_msg("/a", 2))
     assert core.latest_offset() == 2
     assert [m.payload.n for m in core.replay(from_offset=0)] == [1, 2]
+    log.close()
+
+
+def test_opens_a_journal_written_before_trace_ids(db_path, schemas):
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE journal (offset INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, "
+        "ts TEXT NOT NULL, topic TEXT NOT NULL, source_node TEXT NOT NULL, correlation_id TEXT, "
+        "reply_to TEXT, payload TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO journal(id, ts, topic, source_node, payload) "
+        "VALUES ('m1', '2026-08-15T00:00:00+00:00', '/a', 'x', '{\"n\": 1}')"
+    )
+    conn.commit()
+    conn.close()
+
+    log = SqliteLog(db_path, schemas=schemas)
+    log.append(_msg("/a", 2).model_copy(update={"trace_id": "t"}))
+    assert [m.trace_id for m in log.read()] == [None, "t"]
     log.close()

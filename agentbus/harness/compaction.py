@@ -10,7 +10,6 @@ FILE_REINJECT_CAP_TOKENS = 5_000
 POST_COMPACT_BUDGET_TOKENS = 50_000
 MAX_CONSECUTIVE_COMPACT_FAILURES = 3
 MAX_TOOL_OUTPUT_TOKENS = 4_000
-TRUNCATED_TOOL_OUTPUT_TOKENS = 64
 
 
 def estimate_tokens(value: str) -> int:
@@ -35,16 +34,10 @@ class CompactResult:
 
 
 class MicroCompact:
-    """Cheap, stateless tool output truncation."""
+    """Cheap, stateless tool output truncation: keeps the start and the end."""
 
-    def __init__(
-        self,
-        *,
-        max_tool_output_tokens: int = MAX_TOOL_OUTPUT_TOKENS,
-        truncated_output_tokens: int = TRUNCATED_TOOL_OUTPUT_TOKENS,
-    ) -> None:
+    def __init__(self, *, max_tool_output_tokens: int = MAX_TOOL_OUTPUT_TOKENS) -> None:
         self.max_tool_output_tokens = max_tool_output_tokens
-        self.truncated_output_tokens = truncated_output_tokens
 
     async def compact(self, messages: list[ConversationTurn]) -> list[ConversationTurn]:
         compacted: list[ConversationTurn] = []
@@ -52,19 +45,19 @@ class MicroCompact:
             if turn.role != "tool_result":
                 compacted.append(turn)
                 continue
-            token_count = turn.token_count or estimate_tokens(turn_text(turn))
-            if token_count <= self.max_tool_output_tokens:
+            text = turn_text(turn)
+            note = "\n[tool output truncated: {} characters omitted here]\n"
+            # estimate_tokens counts 4 characters per token.
+            half = (self.max_tool_output_tokens * 4 - len(note) - 10) // 2
+            if estimate_tokens(text) <= self.max_tool_output_tokens:
                 compacted.append(turn)
                 continue
-            placeholder = (
-                f"[tool output truncated: {token_count} tokens -> "
-                f"{self.truncated_output_tokens} tokens]"
-            )
+            shortened = text[:half] + note.format(len(text) - 2 * half) + text[-half:]
             compacted.append(
                 turn.model_copy(
                     update={
-                        "content": placeholder,
-                        "token_count": estimate_tokens(placeholder),
+                        "content": shortened,
+                        "token_count": estimate_tokens(shortened),
                     }
                 )
             )
@@ -99,6 +92,8 @@ class AutoCompact:
 
         self.breaker.record_success()
         recent = list(messages[-self._recent_turns :]) if self._recent_turns > 0 else []
+        # Thinking blocks are tied to the history they were produced in.
+        recent = [turn.model_copy(update={"provider_blocks": None}) for turn in recent]
         summary_turn = ConversationTurn(
             role="assistant",
             content=f"[conversation summary]\n{summary[:MAX_SUMMARY_TOKENS]}",
@@ -118,7 +113,6 @@ __all__ = [
     "MAX_SUMMARY_TOKENS",
     "MAX_TOOL_OUTPUT_TOKENS",
     "POST_COMPACT_BUDGET_TOKENS",
-    "TRUNCATED_TOOL_OUTPUT_TOKENS",
     "AutoCompact",
     "CompactResult",
     "FullCompact",

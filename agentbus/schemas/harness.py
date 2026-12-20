@@ -66,5 +66,8 @@ class ConversationTurn(BaseModel):
     content: str | list[ContentBlock]
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None  # set on tool_result turns; links result to its ToolCall
+    # Assistant tool-call turns only: the message in the provider's own format,
+    # for providers that need it back verbatim during the tool loop.
+    provider_blocks: list[dict[str, Any]] | None = None
     token_count: int = 0
     timestamp: datetime = Field(default_factory=_utcnow)

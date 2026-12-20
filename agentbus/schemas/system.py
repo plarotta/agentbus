@@ -34,13 +34,18 @@ class Heartbeat(BaseModel):
 
 
 class BackpressureEvent(BaseModel):
-    """Published to /system/backpressure when a subscriber queue drops a message."""
+    """Published to /system/backpressure when a node falls behind.
+
+    Under "spill" nothing is lost: the event marks the backlog reaching the
+    node's queue_size, then ten times that, and so on. The other policies publish
+    one event per dropped message.
+    """
 
     topic: str
     subscriber_node: str
-    queue_size: int
-    dropped_message_id: str
-    policy: Literal["drop-oldest", "drop-newest"]
+    queue_size: int  # messages waiting, including this one under "spill"
+    dropped_message_id: str | None = None  # None under "spill"
+    policy: Literal["spill", "drop-oldest", "drop-newest"]
 
 
 class ChannelStatus(BaseModel):

@@ -63,7 +63,8 @@ async def test_publish_subscribe_over_the_wire(server):
     await client.publish("/a", _P(n=7))
     env = await asyncio.wait_for(q.get(), timeout=2)
     assert env.payload == {"n": 7}
-    assert env.source_node == "remote"
+    # Marked as remote, so a client can't pose as an in-process node.
+    assert env.source_node == "remote:remote"
     await client.close()
 
 
@@ -77,7 +78,7 @@ async def test_two_ws_clients_share_a_bus(server):
     await a.publish("/a", _P(n=42))
     env = await asyncio.wait_for(qb.get(), timeout=2)
     assert env.payload == {"n": 42}
-    assert env.source_node == "a"
+    assert env.source_node == "remote:a"
     await a.close()
     await b.close()
 

@@ -6,6 +6,45 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Durable nodes.** `Node.durable = True` with a `SqliteLog` redelivers, after a
+  restart, every message the node had not finished. Delivery is at-least-once.
+- **`Node.max_retries`** retries a failed `on_message`. Off by default.
+- **`Node.queue_size`** sets how many messages wait in memory for a node; `0`
+  means no limit.
+- **`Message.trace_id`** is shared by everything one root message caused,
+  including across nested requests. `/trace` follows it. Existing journals gain
+  the column when opened.
+
+### Changed
+- **A node that falls behind no longer loses messages.** Past `queue_size` they
+  wait, compressed, in a temporary file and arrive in order. This is the new
+  default topic policy, `"spill"`; `"drop-oldest"` was the old one and remains
+  available. The bus warns when a backlog starts and at every tenfold increase.
+  `BackpressureEvent.dropped_message_id` is `None` for those events.
+- **Publishes from WebSocket clients carry `source_node="remote:<name>"`**, so an
+  unauthenticated client can't pose as an in-process node. Code that matches on a
+  remote client's name needs the prefix.
+- **`Harness` no longer sends a temperature unless you set one.** It used to send
+  `0.0`, which current Claude models reject.
+- Anthropic's default `max_tokens` is 8192 (was 1024), because thinking counts
+  towards it.
+- Oversized tool output keeps its start and end, up to `MAX_TOOL_OUTPUT_TOKENS`.
+  `TRUNCATED_TOOL_OUTPUT_TOKENS` is removed.
+
+### Fixed
+- **`"drop-oldest"` only evicts the topic's own messages.** It could discard a
+  message from another topic that shared the node's queue.
+- **`Node.concurrency` now takes effect.** Nodes handled one message at a time
+  whatever it was set to.
+- **OpenAI:** chat crashed on startup, and streamed tool arguments arrived empty.
+- **Anthropic:** thinking blocks are returned unmodified during a tool loop.
+- **Ollama:** configuring any tool raised `AttributeError`; tools, arguments and
+  results now use Ollama's documented format.
+- **A tool call denied by an extension** now gets a result, so the conversation
+  stays valid for the provider.
+- **Install instructions** point to GitHub; the package is not on PyPI yet.
+
 ## [0.3.0] - 2026-08-15
 
 ### Added

@@ -1,3 +1,4 @@
+import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -17,6 +18,9 @@ class Chunk:
     tool_call_id: str | None = None
     tool_name: str | None = None
     tool_arguments: str | dict[str, Any] | None = None
+    # The complete assistant message in the provider's own block format, for
+    # providers that require it back verbatim (Anthropic thinking blocks).
+    provider_blocks: list[dict[str, Any]] | None = None
 
 
 @dataclass(slots=True)
@@ -58,7 +62,7 @@ class Provider(Protocol):
         self,
         messages: list[Any],
         tools: list[ToolSchema],
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         stop: list[str] | None = None,
         signal: Any | None = None,
@@ -68,6 +72,19 @@ class Provider(Protocol):
     def context_window(self) -> int: ...
 
     def count_tokens(self, messages: list[Any]) -> int: ...
+
+
+def parse_tool_arguments(arguments: str | dict[str, Any] | None) -> dict[str, Any]:
+    """Parse tool-call arguments, keeping malformed JSON under a ``raw`` key."""
+    if isinstance(arguments, dict):
+        return arguments
+    stripped = (arguments or "").strip()
+    if not stripped:
+        return {}
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        return {"raw": stripped}
 
 
 def chunk_to_tool_call(chunk: Chunk) -> ToolCall | None:
@@ -84,4 +101,5 @@ __all__ = [
     "SystemPrompt",
     "ToolSchema",
     "chunk_to_tool_call",
+    "parse_tool_arguments",
 ]

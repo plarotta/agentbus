@@ -26,7 +26,7 @@ AgentBus separates concerns the way ROS does for robotics: agents communicate th
 | `MessageBus` | Broker — registers topics/nodes, drives the spin loop, exposes introspection |
 | `Harness` | Self-contained LLM agent loop — tool dispatch, session history, context compaction |
 
-Nodes declare what they publish and subscribe to. The bus enforces schema correctness at runtime. No node can fake another node's identity — `source_node` is always set by the bus.
+Nodes declare what they publish and subscribe to. The bus enforces schema correctness at runtime. No node can fake another node's identity — `source_node` is always set by the bus, and unauthenticated WebSocket clients are marked `remote:<name>`.
 
 ## Install
 
@@ -36,7 +36,8 @@ With [uv](https://github.com/astral-sh/uv) (recommended):
 uv sync --extra anthropic     # or: openai, ollama, cli, tui, mcp, slack, telegram, channels, all
 ```
 
-Plain pip works too — `pip install "agentbus-graph[anthropic]"`, etc.
+Plain pip works too. The package is not on PyPI yet, so install from GitHub:
+`pip install "agentbus-graph[anthropic] @ git+https://github.com/plarotta/agentbus"`.
 
 ## First run
 
@@ -161,6 +162,6 @@ The bus auto-registers these topics — nodes never publish to them directly:
 |-------|---------|------|
 | `/system/lifecycle` | `LifecycleEvent` | Node state transitions |
 | `/system/heartbeat` | `Heartbeat` | Every 30 seconds |
-| `/system/backpressure` | `BackpressureEvent` | Queue overflow |
+| `/system/backpressure` | `BackpressureEvent` | A node falls behind, or a message is dropped |
 | `/system/telemetry` | `TelemetryEvent` | Harness events |
 | `/system/channels` | `ChannelStatus` | Multi-channel gateway lifecycle transitions |
