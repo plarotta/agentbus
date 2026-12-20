@@ -33,9 +33,9 @@ control flow. AgentBus moves the topology into a visible, testable graph:
   sub-agent only knows the topics it speaks—not its neighbors' implementations.
 - **Production behavior is inspectable.** Render the graph, tail any topic,
   trace a correlation ID, inspect queue pressure, or replay durable history.
-- **Reliability is structural.** Bounded queues, circuit breakers, request
-  timeouts, lifecycle events, graceful draining, and structured logs operate at
-  graph boundaries rather than as ad-hoc application code.
+- **Reliability is structural.** Queues that overflow to disk, circuit breakers,
+  request timeouts, lifecycle events, graceful draining, and structured logs
+  operate at graph boundaries rather than as ad-hoc application code.
 
 Read the [graph engineering guide](docs/graph-engineering.md) for the workflow
 and the built-in dashboard's role in it.

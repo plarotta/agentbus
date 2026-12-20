@@ -162,6 +162,6 @@ The bus auto-registers these topics — nodes never publish to them directly:
 |-------|---------|------|
 | `/system/lifecycle` | `LifecycleEvent` | Node state transitions |
 | `/system/heartbeat` | `Heartbeat` | Every 30 seconds |
-| `/system/backpressure` | `BackpressureEvent` | Queue overflow |
+| `/system/backpressure` | `BackpressureEvent` | A node falls behind, or a message is dropped |
 | `/system/telemetry` | `TelemetryEvent` | Harness events |
 | `/system/channels` | `ChannelStatus` | Multi-channel gateway lifecycle transitions |

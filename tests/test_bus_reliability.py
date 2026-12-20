@@ -78,32 +78,83 @@ async def test_failed_handler_is_retried_up_to_max_retries(retries, attempts, er
 # ── queue limits ──────────────────────────────────────────────────────────────
 
 
-async def _burst(size_attr: dict, caplog) -> int:
-    class Counter(Node):
-        name = "counter"
-        subscriptions = ["/in"]
-        seen = 0
+class Collector(Node):
+    name = "collector"
+    subscriptions = ["/in", "/other"]
 
-        async def on_message(self, msg):
-            self.seen += 1
+    def __init__(self) -> None:
+        self.seen: list[tuple[str, int]] = []
 
-    node = type("Counter", (Counter,), size_attr)()
+    async def on_message(self, msg):
+        self.seen.append((msg.topic, msg.payload.n))
+
+
+async def test_burst_is_delivered_in_order_with_a_bounded_number_in_memory(caplog):
+    bus = _bus()
+    bus.register_node(node := Collector())
+    for n in range(1500):
+        bus.publish("/in", _P(n=n))
+    queue = bus._nodes["collector"].queue
+    assert (queue.qsize(), queue.in_memory) == (1500, 100)
+    # One warning when it starts falling behind, one more at ten times that.
+    assert caplog.text.count("falling behind") == 2
+
+    await bus.spin(max_messages=1500, timeout=5)
+    assert node.seen == [("/in", n) for n in range(1500)]
+    assert queue._disk is None  # disk space released once caught up
+
+
+async def test_order_holds_while_publishing_and_consuming_overlap():
+    bus = _bus()
+    bus.register_node(node := Collector())
+    for n in range(900):
+        bus.publish("/in", _P(n=n))
+        if n % 3 == 0:
+            await bus.spin_once()
+    await bus.spin(max_messages=600, timeout=5)
+    assert node.seen == [("/in", n) for n in range(900)]
+
+
+async def test_queue_size_zero_keeps_everything_in_memory():
+    node = type("Unlimited", (Collector,), {"queue_size": 0})()
     bus = _bus()
     bus.register_node(node)
     for n in range(500):
         bus.publish("/in", _P(n=n))
+    assert bus._nodes["collector"].queue.in_memory == 500
+
+
+async def test_message_that_cannot_be_stored_waits_in_memory(caplog):
+    class Local(BaseModel):  # defined in a function, so it can't be pickled
+        n: int = 0
+
+    bus = MessageBus(socket_path=None)
+    bus.register_topic(Topic[Local]("/in"))
+    bus.register_topic(Topic[_P]("/other"))
+    bus.register_node(node := Collector())
+    expected = []
+    for n in range(300):
+        topic, model = ("/in", Local) if n % 2 else ("/other", _P)
+        bus.publish(topic, model(n=n))
+        expected.append((topic, n))
+    assert caplog.text.count("keeping it in memory") == 1
+    await bus.spin(max_messages=300, timeout=5)
+    assert node.seen == expected
+
+
+async def test_drop_oldest_topic_never_evicts_another_topics_messages():
+    bus = MessageBus(socket_path=None)
+    bus.register_topic(Topic[_P]("/in"))
+    bus.register_topic(Topic[_P]("/other", backpressure_policy="drop-oldest"))
+    bus.register_node(node := Collector())
+    for n in range(200):
+        bus.publish("/in", _P(n=n))
+        bus.publish("/other", _P(n=n))
     await bus.spin(timeout=0.3)
-    return node.seen
-
-
-async def test_queue_size_zero_never_drops(caplog):
-    assert await _burst({"queue_size": 0}, caplog) == 500
-    assert "dropped" not in caplog.text
-
-
-async def test_default_queue_drops_loudly(caplog):
-    assert await _burst({}, caplog) == 100
-    assert "dropped" in caplog.text
+    assert [n for topic, n in node.seen if topic == "/in"] == list(range(200))
+    latest = [n for topic, n in node.seen if topic == "/other"]
+    assert len(latest) == 50  # as many as were waiting when the queue filled up
+    assert latest == list(range(150, 200))
 
 
 # ── crash recovery ────────────────────────────────────────────────────────────
@@ -156,6 +207,20 @@ async def test_durable_node_resumes_unfinished_messages_after_restart(open_log):
     bus.register_node(third := Durable())
     await bus.spin(timeout=0.1)
     assert third.seen == []
+
+
+async def test_durable_backlog_is_bounded_in_memory_after_restart(open_log):
+    bus = _bus(open_log())
+    bus.register_node(Durable())
+    for n in range(500):
+        bus.publish("/in", _P(n=n))
+    assert bus._nodes["durable"].queue.in_memory == 100  # and the process dies here
+
+    bus = _bus(open_log())
+    bus.register_node(node := Durable())
+    assert bus._nodes["durable"].queue.in_memory == 100
+    await bus.spin(max_messages=500, timeout=5)
+    assert node.seen == list(range(500))
 
 
 async def test_new_durable_node_does_not_replay_old_history(open_log):

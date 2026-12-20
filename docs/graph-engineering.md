@@ -81,7 +81,7 @@ graph while it works, and then replace or add nodes as your product requires.
 ## Reliability at graph boundaries
 
 AgentBus applies reliability mechanisms where edges fail: schema validation,
-bounded queues with explicit backpressure behavior, request/reply timeouts,
+queues that overflow to disk instead of dropping messages, request/reply timeouts,
 circuit breakers, correlation-aware structured logging, graceful draining, and
 atomic session writes. The chat runner adds sandboxing and permission policy to
 tool execution.

@@ -129,8 +129,9 @@ The bus validates every payload against `topic.schema` before fan-out. A
 Topics own three orthogonal features:
 - **Fan-out**: deliver a message to every subscribed node's queue
 - **Retention**: keep the last N messages in a buffer for history queries
-- **Backpressure**: when a subscriber's queue is full, drop messages according
-  to `backpressure_policy` (`"drop-oldest"` or `"drop-newest"`)
+- **Backpressure**: when a node can't keep up, `backpressure_policy` decides
+  whether further messages wait on disk (`"spill"`, the default) or some are
+  dropped (`"drop-oldest"`, `"drop-newest"`)
 
 ### Node
 
@@ -197,7 +198,7 @@ bus.publish(topic, payload)
      ├─ build Message(id, timestamp, source_node, topic, payload)
      ├─ append to topic retention buffer
      ├─ fan-out to each subscriber queue
-     │    ├─ if queue full → apply backpressure_policy
+     │    ├─ if queue_size are waiting → apply backpressure_policy
      │    └─ emit BackpressureEvent to /system/backpressure
      └─ check _pending_requests for correlation_id matches
           └─ resolve request/reply futures

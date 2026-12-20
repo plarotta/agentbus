@@ -5,6 +5,7 @@ from abc import ABC
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from agentbus.message import Message
+from agentbus.node_queue import NodeQueue
 from agentbus.utils import CircuitBreaker
 
 _DEFAULT_MAX_ERRORS = 10
@@ -71,15 +72,15 @@ class Node(ABC):
     publications: ClassVar[list[str]] = []
     concurrency: ClassVar[int] = 1
     concurrency_mode: ClassVar[Literal["parallel", "serial"]] = "parallel"
-    # Messages that may wait for this node before the topic's backpressure
-    # policy drops some. 0 = no limit.
+    # Messages that may wait in memory for this node. Past that, the topic's
+    # backpressure policy applies: by default they wait on disk. 0 = no limit.
     queue_size: ClassVar[int] = _DEFAULT_QUEUE_SIZE
     # Extra attempts when on_message raises. Off by default because a retry
     # repeats any side effect the failed attempt already had.
     max_retries: ClassVar[int] = 0
     # Redeliver messages this node had not finished when the process stopped.
     # Needs a durable log (SqliteLog). Delivery is at-least-once, so on_message
-    # must tolerate seeing a message twice. Durable nodes have no queue limit.
+    # must tolerate seeing a message twice.
     durable: ClassVar[bool] = False
 
     @property
@@ -120,7 +121,7 @@ class NodeHandle:
     ) -> None:
         self.node = node
         self.state = NodeState.CREATED
-        self.queue: asyncio.Queue[Message] = asyncio.Queue(maxsize=queue_size)
+        self.queue = NodeQueue(maxsize=queue_size)
         self.max_in_flight = 1 if node.concurrency_mode == "serial" else max(1, node.concurrency)
         self.semaphore = asyncio.Semaphore(self.max_in_flight)
         # Log offsets being handled right now, and the highest one taken so far.

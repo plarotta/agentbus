@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import contextvars
 import dataclasses
+import heapq
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ from agentbus.introspection import (
 from agentbus.logging_config import reset_correlation_id, set_correlation_id
 from agentbus.message import Message
 from agentbus.node import Node, NodeHandle, NodeState
+from agentbus.node_queue import NodeQueue
 from agentbus.schemas.system import (
     BackpressureEvent,
     ChannelStatus,
@@ -186,7 +188,7 @@ class MessageBus:
         self._heartbeat_interval = heartbeat_interval
         self._pending_requests: dict[tuple[str, str], asyncio.Future] = {}
         self._publishing_backpressure = False
-        self._drop_warned: set[str] = set()
+        self._backlog_warned: set[tuple[str, int]] = set()
         self._socket_path = socket_path
 
         # Auto-register system topics
@@ -223,7 +225,7 @@ class MessageBus:
 
         handle = NodeHandle(
             node,
-            queue_size=0 if node.durable else node.queue_size,
+            queue_size=node.queue_size,
             max_errors=MAX_CONSECUTIVE_NODE_ERRORS,
         )
 
@@ -250,13 +252,11 @@ class MessageBus:
             if cursor is None:  # first registration: start from here, not from old history
                 store.save_cursor(node.name, self.latest_offset())
             else:
-                unfinished = {
-                    msg.offset: msg
-                    for pattern in node.subscriptions
-                    for msg in self.replay(from_offset=cursor, topic=pattern)
-                }
-                for _, msg in sorted(unfinished.items()):
-                    handle.queue.put_nowait(msg)
+                replays = [self.replay(from_offset=cursor, topic=p) for p in node.subscriptions]
+                for msg in heapq.merge(*replays, key=lambda m: m.offset or 0):
+                    if msg.offset != cursor:  # patterns can overlap
+                        cursor = msg.offset
+                        handle.queue.put_nowait(msg)
 
         self._nodes[node.name] = handle
 
@@ -315,14 +315,15 @@ class MessageBus:
         self._total_messages += 1
 
         for ev in events:
-            if ev.subscriber_node not in self._drop_warned:
-                self._drop_warned.add(ev.subscriber_node)
+            if (ev.subscriber_node, ev.queue_size) not in self._backlog_warned:
+                self._backlog_warned.add((ev.subscriber_node, ev.queue_size))
                 logger.warning(
-                    "Node %r queue is full (queue_size=%d): message dropped from %r. "
-                    "Further drops are only reported on /system/backpressure.",
+                    "Node %r is falling behind (%d messages waiting): %s.",
                     ev.subscriber_node,
                     ev.queue_size,
-                    topic_name,
+                    "new ones wait on disk"
+                    if ev.policy == "spill"
+                    else f"dropping messages from {topic_name!r}, see /system/backpressure",
                 )
 
         # Publish backpressure events — guard against infinite recursion
@@ -967,7 +968,7 @@ class MessageBus:
             raise RequestTimeoutError(f"Topic {topic!r} is not registered")
 
         temp_name = f"_wait_{uuid4().hex[:8]}"
-        temp_queue: asyncio.Queue[Message] = asyncio.Queue()
+        temp_queue = NodeQueue()
         t.add_subscriber(temp_name, temp_queue)
 
         loop = asyncio.get_running_loop()
@@ -1008,7 +1009,7 @@ class MessageBus:
             return
 
         temp_name = f"_echo_{uuid4().hex[:8]}"
-        temp_queue: asyncio.Queue[Message] = asyncio.Queue()
+        temp_queue = NodeQueue()
         t.add_subscriber(temp_name, temp_queue)
 
         count = 0

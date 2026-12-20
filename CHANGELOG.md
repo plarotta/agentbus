@@ -10,13 +10,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Durable nodes.** `Node.durable = True` with a `SqliteLog` redelivers, after a
   restart, every message the node had not finished. Delivery is at-least-once.
 - **`Node.max_retries`** retries a failed `on_message`. Off by default.
-- **`Node.queue_size`** sets how many messages may wait for a node; `0` means no
-  limit. The first dropped message per node now logs a warning.
+- **`Node.queue_size`** sets how many messages wait in memory for a node; `0`
+  means no limit.
 - **`Message.trace_id`** is shared by everything one root message caused,
   including across nested requests. `/trace` follows it. Existing journals gain
   the column when opened.
 
 ### Changed
+- **A node that falls behind no longer loses messages.** Past `queue_size` they
+  wait, compressed, in a temporary file and arrive in order. This is the new
+  default topic policy, `"spill"`; `"drop-oldest"` was the old one and remains
+  available. The bus warns when a backlog starts and at every tenfold increase.
+  `BackpressureEvent.dropped_message_id` is `None` for those events.
 - **Publishes from WebSocket clients carry `source_node="remote:<name>"`**, so an
   unauthenticated client can't pose as an in-process node. Code that matches on a
   remote client's name needs the prefix.
@@ -28,6 +33,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `TRUNCATED_TOOL_OUTPUT_TOKENS` is removed.
 
 ### Fixed
+- **`"drop-oldest"` only evicts the topic's own messages.** It could discard a
+  message from another topic that shared the node's queue.
 - **`Node.concurrency` now takes effect.** Nodes handled one message at a time
   whatever it was set to.
 - **OpenAI:** chat crashed on startup, and streamed tool arguments arrived empty.

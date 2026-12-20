@@ -61,7 +61,7 @@ uv sync --extra channels     # install both channel extras at once
 uv sync --extra ws           # install websockets for WebSocketTransport + BusServer
 uv sync --extra ui           # install fastapi + uvicorn for the `agentbus ui` web dashboard
 uv sync --extra all          # install all optional deps
-uv run pytest tests/ -v      # run all tests (593 passing)
+uv run pytest tests/ -v      # run all tests (597 passing)
 uv run pytest tests/test_chat.py -v      # single test file
 uv run pytest tests/test_chat.py::TestChatSession::test_headless_echo -v  # single test
 uv run ruff check .          # lint (config in pyproject.toml [tool.ruff])
@@ -93,6 +93,7 @@ agentbus/
 ├── bus.py                   # MessageBus, _BusHandle
 ├── topic.py                 # Topic[T], retention buffer
 ├── node.py                  # Node ABC, NodeHandle, BusHandle protocol
+├── node_queue.py            # NodeQueue: waiting messages, overflow to disk
 ├── message.py               # Message[T] frozen envelope
 ├── introspection.py         # TopicInfo, NodeInfo, BusGraph, SpinResult (dataclasses only)
 ├── errors.py                # AgentBusError hierarchy
@@ -157,7 +158,7 @@ They have identical fields. The PlannerNode bridge maps between them. When impor
 Auto-registered by the bus at `__init__` — nodes never publish to these:
 - `/system/lifecycle` — `LifecycleEvent` on node state transitions
 - `/system/heartbeat` — `Heartbeat` snapshot every 30s
-- `/system/backpressure` — `BackpressureEvent` on queue overflow
+- `/system/backpressure` — `BackpressureEvent` when a node falls behind or a message is dropped
 - `/system/telemetry` — `TelemetryEvent` from the harness
 - `/system/channels` — `ChannelStatus` from multi-channel gateways
 
@@ -172,7 +173,7 @@ Every retry loop uses a `CircuitBreaker` from `utils.py`. Named constants per op
 `Topic.matches(pattern)` supports two wildcards: `*` (exactly one path segment) and `**` (zero or more segments). These work at any position in the pattern, not just the final segment. Implementation: `Topic.matches()` delegates to the module-level `_match_pattern(pattern, name)`, which calls a recursive `_match_parts` helper. `_match_pattern` is also exported and used directly by `bus.py` for publication-side checks (subscriptions use `t.matches(pattern)`, publications use `_match_pattern(p, t.name)`).
 
 ### Backpressure policy scope
-Backpressure policy is **per-topic**, not per-subscriber. `Topic(..., backpressure_policy="drop-oldest"|"drop-newest")`. The plan's `"block"` policy is not implemented.
+Backpressure policy is **per-topic**, not per-subscriber. `Topic(..., backpressure_policy="spill"|"drop-oldest"|"drop-newest")`, default `"spill"`. A `"block"` policy is deliberately absent: agent graphs have cycles, so blocking publishers can deadlock.
 
 ### NodeState naming
 `NodeState` uses `CREATED`/`STOPPED` (not `INIT`/`SHUTDOWN` as plan spec says). These name the state the node is *in*, not the transition it's *doing*. All four values: `CREATED` (initial), `RUNNING` (after on_init), `STOPPED` (after on_shutdown), `ERROR` (circuit breaker tripped).
@@ -204,7 +205,7 @@ class Topic:
 `Topic[ToolRequest]("/tools/request")` → creates a subclass with `_schema = ToolRequest`, then instantiates it.
 
 ### Unified NodeHandle queue
-Each `NodeHandle` holds a single `asyncio.Queue` (not one per subscribed topic). Default max size is `_DEFAULT_QUEUE_SIZE = 100` (defined in `node.py`). When `topic.put()` fans out, it writes the message to each subscribed node's queue. `msg.topic` in the envelope handles routing in `on_message`. `Topic.add_subscriber(node_name, queue)` receives the queue reference from the NodeHandle.
+Each `NodeHandle` holds a single `NodeQueue` (`node_queue.py`, not one per subscribed topic). It never fills up: `maxsize` caps the messages held in memory, and the rest wait, pickled and compressed, in a temporary SQLite database that is closed once the node catches up. Default `maxsize` is `_DEFAULT_QUEUE_SIZE = 100` (defined in `node.py`). When `topic.put()` fans out, it writes the message to each subscribed node's queue. `msg.topic` in the envelope handles routing in `on_message`. `Topic.add_subscriber(node_name, queue)` receives the queue reference from the NodeHandle.
 
 ### concurrency_mode
 `Node.concurrency_mode: Literal["parallel", "serial"] = "parallel"`. When `"serial"`, the bus creates `Semaphore(1)` regardless of `node.concurrency`. Use `"serial"` for nodes that mutate filesystem or system state.
