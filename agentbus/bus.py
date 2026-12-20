@@ -521,21 +521,21 @@ class MessageBus:
         self._running = True
         stop_event = asyncio.Event()
         processed: list[int] = [0]  # mutable int for asyncio tasks to share
+        active: list[int] = [0]  # messages being handled right now
         signals_received: list[int] = [0]  # 0 = none, 1 = graceful, 2+ = escalate
 
         async def _node_loop(handle: NodeHandle) -> None:
             while handle.state != NodeState.ERROR:
-                try:
-                    msg = await asyncio.wait_for(handle.queue.get(), timeout=0.05)
-                except TimeoutError:
-                    # Queue idle this poll; exit only if shutdown was requested.
-                    if stop_event.is_set():
-                        return
-                    continue
-                except asyncio.CancelledError:
-                    return
+                # Idle loops wait here without polling until shutdown cancels them.
+                msg = await handle.queue.get()
+                if handle.state == NodeState.ERROR:
+                    return  # type: ignore[unreachable]  # tripped while waiting
 
-                await self._dispatch_message(handle, msg)
+                active[0] += 1
+                try:
+                    await self._dispatch_message(handle, msg)
+                finally:
+                    active[0] -= 1
                 processed[0] += 1
 
                 if max_messages is not None and processed[0] >= max_messages:
@@ -548,6 +548,19 @@ class MessageBus:
         # Short-circuit: max_messages=0 means process nothing
         if max_messages is not None and max_messages == 0:
             stop_event.set()
+
+        bounded = False  # stopped by max_messages or until, not from outside
+
+        def _busy() -> bool:
+            if active[0]:
+                return True
+            return not bounded and any(
+                h.queue.qsize() for h in self._nodes.values() if h.state == NodeState.RUNNING
+            )
+
+        async def _drain() -> None:
+            while _busy() and not all(t.done() for t in loop_tasks):
+                await asyncio.sleep(0.01)
 
         loop_tasks = [
             asyncio.create_task(_node_loop(h))
@@ -576,34 +589,34 @@ class MessageBus:
                 await asyncio.wait_for(stop_event.wait(), timeout=timeout)
             else:
                 await stop_event.wait()
+            bounded = signals_received[0] == 0
         except TimeoutError:
             pass  # timeout elapsed — proceed to shutdown
+        except asyncio.CancelledError:
+            self._running = False
+            for t in (*loop_tasks, heartbeat_task, *([socket_task] if socket_task else [])):
+                t.cancel()
+            self._remove_signal_handlers(handled_signals)
+            raise
 
         # ── SHUTDOWN ──────────────────────────────────────────────────────────
         self._running = False
         stop_event.set()
 
-        # Drain: give node loops a window to finish queued messages before
+        # Drain: let nodes finish queued messages, and any those lead to, before
         # cancelling. With drain_timeout=0 (the default), cancel straight away.
         if drain_timeout > 0 and signals_received[0] < 2:
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(*loop_tasks, return_exceptions=True),
-                    timeout=drain_timeout,
-                )
+                await asyncio.wait_for(_drain(), timeout=drain_timeout)
             except TimeoutError:
                 logger.warning(
-                    "drain_timeout (%.1fs) elapsed — force-cancelling %d node loop(s)",
+                    "drain_timeout (%.1fs) elapsed — cancelling %d running handler(s)",
                     drain_timeout,
-                    sum(1 for t in loop_tasks if not t.done()),
+                    active[0],
                 )
-                for t in loop_tasks:
-                    t.cancel()
-                await asyncio.gather(*loop_tasks, return_exceptions=True)
-        else:
-            for t in loop_tasks:
-                t.cancel()
-            await asyncio.gather(*loop_tasks, return_exceptions=True)
+        for t in loop_tasks:
+            t.cancel()
+        await asyncio.gather(*loop_tasks, return_exceptions=True)
 
         heartbeat_task.cancel()
         await asyncio.gather(heartbeat_task, return_exceptions=True)

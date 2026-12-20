@@ -190,6 +190,8 @@ finished, in order, ahead of new ones. Good to know:
   replay older history.
 - A message that still fails after `max_retries` counts as finished. The failure
   is published to `/system/lifecycle`.
+- A crash of the process loses nothing that was published. A power cut can lose
+  the last few messages, because `SqliteLog` doesn't wait for the disk each time.
 - Progress is stored under the node's `name`. Renaming a node starts it afresh.
 - A topic whose policy drops messages also drops them for durable nodes.
 

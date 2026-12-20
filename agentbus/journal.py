@@ -78,6 +78,10 @@ class SqliteLog:
         self.schemas = TOPIC_SCHEMAS if schemas is None else schemas
         self.tail: deque[Message] = deque(maxlen=tail_maxlen)
         self._conn = sqlite3.connect(self.path)
+        # Don't wait for the disk on every publish. A crash of this process loses
+        # nothing; a power cut can lose the last few messages.
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(_SCHEMA)
         if "trace_id" not in {row[1] for row in self._conn.execute("PRAGMA table_info(journal)")}:
             self._conn.execute("ALTER TABLE journal ADD COLUMN trace_id TEXT")

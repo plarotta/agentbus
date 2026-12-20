@@ -117,6 +117,84 @@ async def test_drain_timeout_zero_cancels_immediately():
     assert len(processed) == 1
 
 
+async def test_drain_delivers_work_that_running_handlers_still_publish():
+    """An idle node must stay available until the nodes that feed it are done."""
+    bus = make_bus()
+    for name in ("/inbound", "/next"):
+        bus.register_topic(Topic[InboundChat](name))
+    seen: list[str] = []
+
+    class First(Node):
+        name = "first"
+        subscriptions = ["/inbound"]
+        publications = ["/next"]
+
+        async def on_init(self, bus):
+            self.bus = bus
+
+        async def on_message(self, msg: Message):
+            await asyncio.sleep(0.2)
+            await self.bus.publish("/next", msg.payload)
+
+    class Second(Node):
+        name = "second"
+        subscriptions = ["/next"]
+
+        async def on_message(self, msg: Message):
+            seen.append(msg.payload.text)
+
+    bus.register_node(First())
+    bus.register_node(Second())
+    bus.publish("/inbound", inbound("m0"))
+    result = await bus.spin(timeout=0.01, drain_timeout=3.0)
+    assert seen == ["m0"]
+    assert result.duration_s < 1.0  # stops once the work is done
+
+
+async def test_idle_nodes_do_not_poll():
+    bus = make_bus()
+    register_inbound(bus)
+
+    class Idle(Node):
+        name = "idle"
+        subscriptions = ["/inbound"]
+        concurrency = 200
+
+    bus.register_node(Idle())
+    loop = asyncio.get_running_loop()
+    timers = 0
+    call_at = loop.call_at
+
+    def counting_call_at(*args, **kwargs):
+        nonlocal timers
+        timers += 1
+        return call_at(*args, **kwargs)
+
+    loop.call_at = counting_call_at
+    try:
+        await bus.spin(timeout=0.3)
+    finally:
+        del loop.call_at
+    assert timers < 20
+
+
+async def test_cancelling_spin_stops_its_tasks():
+    bus = make_bus()
+    register_inbound(bus)
+
+    class N(Node):
+        name = "n"
+        subscriptions = ["/inbound"]
+
+    bus.register_node(N())
+    before = asyncio.all_tasks()
+    spin = asyncio.create_task(bus.spin())
+    await asyncio.sleep(0.05)
+    spin.cancel()
+    await asyncio.gather(spin, return_exceptions=True)
+    assert asyncio.all_tasks() == before
+
+
 # ── signal handlers ──────────────────────────────────────────────────────────
 
 
