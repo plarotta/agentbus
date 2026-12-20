@@ -79,6 +79,20 @@ cargo run --release --example worlds 1000000
   random. What gets out must match to the byte.
 - **Reply reading** cuts a sample reply in each format at every possible byte.
 
+## Related work
+
+- [From Spark to Fire](https://arxiv.org/abs/2603.04474) sends a false message back to be
+  rewritten before others read it.
+- [AgentGuard](https://arxiv.org/abs/2612.17184) cuts off an infected conversation and
+  freezes the agent that received it.
+- [Epistemic State Replication](https://arxiv.org/abs/2607.09748) removes a false premise,
+  and what was derived from it, from one agent's memory.
+- [Sherlock](https://arxiv.org/abs/2511.00330) starts the next steps of a workflow before a
+  check is done, and rolls them back if it fails.
+
+We found none that takes back a message and everything it caused across many agents while
+the others keep working. If you know one, please open an issue.
+
 ## Next
 
 1. A Python binding, so that agents by ID get undo and rules.

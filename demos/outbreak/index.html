@@ -92,16 +92,18 @@ section{padding:clamp(48px,7vw,92px) max(16px,calc((100vw - 1160px)/2))}
 .tint{background:var(--tint)}
 .three b{display:block;margin-top:10px;font-size:clamp(44px,5vw,64px);line-height:1;letter-spacing:-.03em;font-variant-numeric:tabular-nums;color:var(--bad)}
 .three .good b{color:var(--ink)}
+.four{grid-template-columns:repeat(auto-fit,minmax(min(100%,236px),1fr))}
 .note{margin-top:34px;max-width:66ch;color:var(--soft)}.note+.note{margin-top:12px}
 </style>
 <section class="tint">
-  <h2>Stopping one agent is too little. A backup is too much.</h2>
-  <div class="three">
-    <div><h3>Stop the agent you caught</h3><b id="stop"></b><p>others still believe it</p></div>
-    <div><h3>Go back to a copy from before</h3><b id="backup"></b><p>good messages are lost</p></div>
-    <div class="good"><h3>Undo what the message caused</h3><b>0</b><p>others believe it, and no good message is lost</p></div>
+  <h2>Why not just stop it, or correct it?</h2>
+  <div class="three four">
+    <div><h3>Stop the one you caught</h3><b id="stop"></b><p>others still believe it</p></div>
+    <div><h3>Tell everyone it was false</h3><b>28%</b><p>still believed it when <a href="https://arxiv.org/abs/2610.33026">researchers tried that</a> with a small model</p></div>
+    <div><h3>Go back to a backup</h3><b id="backup"></b><p>good messages are lost</p></div>
+    <div class="good"><h3>Undo what it caused</h3><b>0</b><p>others believe it, and no good message is lost</p></div>
   </div>
-  <p class="note" id="whose">These are the numbers of a trial run. After your first undo, they will be yours.</p>
+  <p class="note" id="whose">The first and the third number are from a trial run. After your first undo, they will be yours.</p>
   <p class="note">Checks often come late. OpenAI, for example, has a model review what its own coding agents did <a href="https://openai.com/index/how-we-monitor-internal-coding-agents-misalignment/">within 30 minutes after they finish</a>. By then, an agent can have told many others.</p>
 </section>
 
@@ -450,7 +452,7 @@ function show() {
     else if (report.origins === 1) tag([[report.origin, 'it began here'], ...report.steps ? [[report.caught, 'caught here']] : []], 5);
     if (!report.stopped) {
       compare(report);
-      $('whose').textContent = 'These are the numbers of your last undo.';
+      $('whose').textContent = 'The first and the third number are from your last undo.';
     }
   }
   const [headline, action, detail] = SAY[state](latest);
