@@ -14,10 +14,12 @@ from typing import Any
 from uuid import uuid4
 
 from agentbus.core import BusCore, CursorStore, Hook, LogStore, Sink
+from agentbus.effects import Attempt, Effect, EffectKind, EffectLedger
 from agentbus.errors import (
     AgentBusError,
     DuplicateNodeError,
     DuplicateTopicError,
+    InDoubt,
     RequestTimeoutError,
     UndeclaredPublicationError,
     UndeclaredSubscriptionError,
@@ -55,6 +57,10 @@ RETRY_BASE_DELAY = 0.05
 _current_trace: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "agentbus_trace_id", default=None
 )
+# The message being handled, shared by everything the handler starts.
+_current_attempt: contextvars.ContextVar[Attempt | None] = contextvars.ContextVar(
+    "agentbus_attempt", default=None
+)
 
 
 class _BusHandle:
@@ -80,9 +86,38 @@ class _BusHandle:
                 f"not in declared publications {node.publications!r}"
             )
         handle.messages_published += 1
+        # Handling a message again publishes the same ids, so that nodes further
+        # along recognise work they have already done.
+        attempt = self._attempt()
         self._bus.publish(
-            topic, payload, source_node=self._node_name, correlation_id=correlation_id
+            topic,
+            payload,
+            source_node=self._node_name,
+            correlation_id=correlation_id,
+            message_id=attempt.next_id(topic) if attempt else None,
         )
+
+    def _attempt(self) -> Attempt | None:
+        attempt = _current_attempt.get()
+        return attempt if attempt and attempt.node == self._node_name else None
+
+    async def effect(
+        self,
+        fn: Callable[..., Any],
+        args: dict[str, Any],
+        *,
+        kind: EffectKind = "write",
+        key: str | None = None,
+    ) -> Any:
+        ledger = self._bus._effects
+        attempt = self._attempt()
+        if ledger is None:
+            raise AgentBusError(
+                "effect() needs a durable log: pass MessageBus(log_store=SqliteLog(path))"
+            )
+        if attempt is None:
+            raise AgentBusError("effect() can only be used while handling a message")
+        return await ledger.run(attempt, fn, args, kind, key)
 
     async def request(
         self,
@@ -182,6 +217,7 @@ class MessageBus:
             schemas=self._registry, log_maxlen=message_log_maxlen, log_store=log_store
         )
         self._message_log: deque[Message] = self._core.log
+        self._effects: EffectLedger | None = getattr(self._core._store, "effects", None)
         self._running = False
         self._total_messages = 0
         self._start_time: float = 0.0
@@ -247,6 +283,7 @@ class MessageBus:
                     f"Node {node.name!r} publication {pattern!r} matches no registered topics"
                 )
 
+        self._requeue_settled(handle)
         if node.durable and isinstance(store, CursorStore):
             cursor = store.load_cursor(node.name)
             if cursor is None:  # first registration: start from here, not from old history
@@ -270,6 +307,7 @@ class MessageBus:
         source_node: str = "_bus_",
         correlation_id: str | None = None,
         reply_to: str | None = None,
+        message_id: str | None = None,
     ) -> Message:
         """Build a Message envelope, fan it out to subscribers, and return it.
 
@@ -293,8 +331,9 @@ class MessageBus:
             reply_to=reply_to,
             payload=payload,
         )
-        trace_id = _current_trace.get() or correlation_id or msg.id
-        msg = msg.model_copy(update={"trace_id": trace_id})
+        msg_id = message_id or msg.id
+        trace_id = _current_trace.get() or correlation_id or msg_id
+        msg = msg.model_copy(update={"id": msg_id, "trace_id": trace_id})
 
         # Core: validate (registry) → hooks → append log → transport-sink fan-out.
         final = self._core.publish(msg)
@@ -380,16 +419,20 @@ class MessageBus:
 
     async def _dispatch_message(self, handle: NodeHandle, msg: Message) -> None:
         offset = msg.offset or 0
-        handle.in_flight.add(offset)
-        handle.last_offset = max(handle.last_offset, offset)
+        if offset not in handle.resumed:
+            handle.in_flight.add(offset)
+            handle.last_offset = max(handle.last_offset, offset)
         async with handle.semaphore:
             token = set_correlation_id(msg.correlation_id)
             trace_token = _current_trace.set(msg.trace_id)
             try:
                 await self._handle_with_retries(handle, msg)
                 # Not reached if cancelled, so a durable node sees the message again.
-                handle.in_flight.discard(offset)
-                self._save_cursor(handle)
+                if offset in handle.resumed:
+                    handle.resumed.discard(offset)
+                else:
+                    handle.in_flight.discard(offset)
+                    self._save_cursor(handle)
             finally:
                 handle.messages_received += 1
                 reset_correlation_id(token)
@@ -397,26 +440,85 @@ class MessageBus:
 
     async def _handle_with_retries(self, handle: NodeHandle, msg: Message) -> None:
         name = handle.node.name
-        for attempt in range(handle.node.max_retries + 1):
+        offset = msg.offset or 0
+        for retry in range(handle.node.max_retries + 1):
+            attempt = Attempt(name, msg.id, offset)
+            token = _current_attempt.set(attempt)
             try:
                 await handle.node.on_message(msg)
                 handle.error_breaker.record_success()
+                if offset in handle.resumed and self._effects:
+                    self._effects.release(name, offset)
                 return
             except Exception as e:
-                handle.errors += 1
-                handle.error_breaker.record_failure()
-                if attempt < handle.node.max_retries and not handle.error_breaker.is_open:
+                unfinished = self._effects.unfinished(attempt) if self._effects else []
+                in_doubt = isinstance(e, InDoubt) or any(
+                    u.kind == "write" or u.state == "conflict" for u in unfinished
+                )
+                if not isinstance(e, InDoubt):
+                    handle.errors += 1
+                    handle.error_breaker.record_failure()
+                can_retry = retry < handle.node.max_retries and not handle.error_breaker.is_open
+                if can_retry and not in_doubt:
                     logger.warning("Node %r on_message error, retrying: %s", name, e)
-                    await asyncio.sleep(RETRY_BASE_DELAY * 2**attempt)
+                    await asyncio.sleep(RETRY_BASE_DELAY * 2**retry)
                     continue
                 logger.error("Node %r on_message error: %s", name, e)
-                self.publish(
-                    "/system/lifecycle",
-                    LifecycleEvent(node=name, event="error", error=str(e)),
-                )
+                if self._effects and (in_doubt or unfinished):
+                    key = e.key if isinstance(e, InDoubt) else unfinished[0].key
+                    self._effects.hold(name, offset, key)
+                    logger.warning(
+                        "Node %r: message %s is held until the action %s is settled with "
+                        "bus.mark_done() or bus.mark_not_done().",
+                        name,
+                        msg.id,
+                        key,
+                    )
+                    event = LifecycleEvent(node=name, event="held", error=str(e))
+                else:
+                    if offset in handle.resumed and self._effects:
+                        self._effects.release(name, offset)
+                    event = LifecycleEvent(node=name, event="error", error=str(e))
+                self.publish("/system/lifecycle", event)
                 if handle.error_breaker.is_open:
                     handle.state = NodeState.ERROR
                 return
+            finally:
+                _current_attempt.reset(token)
+
+    # ── Actions in doubt ──────────────────────────────────────────────────────
+
+    def in_doubt(self) -> list[Effect]:
+        """Actions that may or may not have happened, for someone to check."""
+        return self._effects.in_doubt() if self._effects else []
+
+    def mark_done(self, key: str, result: Any = None) -> None:
+        """Settle an action in doubt: it happened, and returned ``result``.
+
+        The held message is then handled again, with ``result`` in place of the
+        action.
+        """
+        self._settle(lambda ledger: ledger.mark_done(key, result))
+
+    def mark_not_done(self, key: str) -> None:
+        """Settle an action in doubt: it did not happen, so it may run again."""
+        self._settle(lambda ledger: ledger.mark_not_done(key))
+
+    def _settle(self, settle: Callable[[EffectLedger], None]) -> None:
+        if self._effects is None:
+            raise AgentBusError("This bus has no effect ledger")
+        settle(self._effects)
+        for handle in self._nodes.values():
+            self._requeue_settled(handle)
+
+    def _requeue_settled(self, handle: NodeHandle) -> None:
+        """Queue held messages whose doubt has been settled."""
+        offsets = self._effects.settled_messages(handle.node.name) if self._effects else []
+        for offset in offsets:
+            if offset not in handle.resumed:
+                for msg in self.replay(from_offset=offset - 1, limit=1):
+                    handle.resumed.add(offset)
+                    handle.queue.put_nowait(msg)
 
     def _save_cursor(self, handle: NodeHandle) -> None:
         """Record the offset below which a durable node has finished everything.

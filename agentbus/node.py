@@ -2,8 +2,10 @@ import asyncio
 import enum
 import logging
 from abc import ABC
+from collections.abc import Callable
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
+from agentbus.effects import EffectKind
 from agentbus.message import Message
 from agentbus.node_queue import NodeQueue
 from agentbus.utils import CircuitBreaker
@@ -47,6 +49,17 @@ class BusHandle(Protocol):
 
     async def topic_history(self, topic: str, n: int = 10) -> list[Message]:
         """Return the last n messages from a topic's retention buffer."""
+        ...
+
+    async def effect(
+        self,
+        fn: Callable[..., Any],
+        args: dict[str, Any],
+        *,
+        kind: EffectKind = "write",
+        key: str | None = None,
+    ) -> Any:
+        """Run ``fn(**args)`` so that handling this message again won't repeat it."""
         ...
 
 
@@ -127,6 +140,8 @@ class NodeHandle:
         # Log offsets being handled right now, and the highest one taken so far.
         self.in_flight: set[int] = set()
         self.last_offset: int = 0
+        # Held messages queued to run again. They are older than the cursor.
+        self.resumed: set[int] = set()
         # Per-node metrics (updated by the bus during spin)
         self.messages_received: int = 0
         self.messages_published: int = 0

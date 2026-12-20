@@ -184,8 +184,8 @@ After a restart, `register_node()` queues every message the node had not
 finished, in order, ahead of new ones. Good to know:
 
 - Delivery is **at-least-once**. A message being handled when the process died
-  is handled again, so make its side effects safe to repeat, for example with an
-  idempotency key built from `msg.id`.
+  is handled again. Run its side effects through
+  [`bus.effect()`](effects.md), so that they don't happen twice.
 - A node's first registration starts from the current end of the log. It does not
   replay older history.
 - A message that still fails after `max_retries` counts as finished. The failure
@@ -529,7 +529,7 @@ The bus auto-registers these topics. Nodes must never publish to them directly.
 ```python
 class LifecycleEvent(BaseModel):
     node: str
-    event: Literal["started", "stopped", "error", "init_failed"]
+    event: Literal["started", "stopped", "error", "held", "init_failed"]
     error: str | None = None
     timestamp: datetime
 ```

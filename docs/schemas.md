@@ -204,8 +204,8 @@ Published to `/system/lifecycle` on node state transitions.
 ```python
 class LifecycleEvent(BaseModel):
     node: str
-    event: Literal["started", "stopped", "error", "init_failed"]
-    error: str | None = None    # set when event == "error" or "init_failed"
+    event: Literal["started", "stopped", "error", "held", "init_failed"]
+    error: str | None = None    # set for "error", "held" and "init_failed"
     timestamp: datetime
 ```
 

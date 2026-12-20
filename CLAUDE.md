@@ -61,7 +61,7 @@ uv sync --extra channels     # install both channel extras at once
 uv sync --extra ws           # install websockets for WebSocketTransport + BusServer
 uv sync --extra ui           # install fastapi + uvicorn for the `agentbus ui` web dashboard
 uv sync --extra all          # install all optional deps
-uv run pytest tests/ -v      # run all tests (601 passing)
+uv run pytest tests/ -v      # run all tests (619 passing)
 uv run pytest tests/test_chat.py -v      # single test file
 uv run pytest tests/test_chat.py::TestChatSession::test_headless_echo -v  # single test
 uv run ruff check .          # lint (config in pyproject.toml [tool.ruff])
@@ -97,6 +97,7 @@ agentbus/
 ├── message.py               # Message[T] frozen envelope
 ├── introspection.py         # TopicInfo, NodeInfo, BusGraph, SpinResult (dataclasses only)
 ├── errors.py                # AgentBusError hierarchy
+├── effects.py               # EffectLedger: actions that must not silently repeat
 ├── utils.py                 # CircuitBreaker
 ├── cli.py                   # agentbus CLI — chat, topic, node, graph, launch
 ├── launch.py                # YAML launcher
@@ -214,6 +215,13 @@ Each node gets one `_node_loop` task per message it may have in flight (`NodeHan
 
 ### Durable nodes
 `Node.durable = True` needs a `CursorStore` (a `LogStore` with `load_cursor`/`save_cursor`; `SqliteLog` is the only one). `register_node` queues everything after the node's saved cursor; a first registration saves the current end of the log instead. The cursor is the offset below which the node has finished everything: `min(in_flight) - 1`, which is safe because queues deliver in offset order. Delivery is at-least-once.
+
+### Effect ledger
+`BusHandle.effect(fn, args, kind=, key=)` runs an action through `EffectLedger` (`effects.py`), whose tables live in the `SqliteLog` database. The rules are in the module docstring and `docs/effects.md`; `tests/crash/check.py` verifies them from outside the process and is the spec for any other implementation (the planned Rust core included), so change it deliberately.
+- **Identity is positional.** `_handle_with_retries` sets a fresh `Attempt` contextvar per try. Action keys and the ids of messages published by a handler are `uuid5(node, message id, what, nth)`, so a second attempt reproduces them. Never derive them from anything random.
+- **A started `write` never reruns by itself**, not even when the handler catches the exception and calls again with other arguments: `_find` returns any outstanding action of the same tool.
+- **The intent row is committed with `synchronous=FULL`** before the action runs; everything else uses the journal's `NORMAL`.
+- **Held messages** (`held` table) count as finished for the cursor. `_requeue_settled` queues them again once settled; their offsets sit in `NodeHandle.resumed` so that they never move the cursor.
 
 ### `on_message` signature
 `Node.on_message(self, msg: Message)` takes only the message — not `(topic, msg)`. The topic is available as `msg.topic`.

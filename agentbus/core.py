@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterator
 from typing import Protocol, runtime_checkable
 
 from agentbus.contracts import TOPIC_SCHEMAS, schema_for
+from agentbus.effects import EffectLedger
 from agentbus.errors import TopicSchemaError
 from agentbus.message import Message
 from agentbus.topic import _match_pattern
@@ -161,7 +162,9 @@ class LogStore(Protocol):
 
 @runtime_checkable
 class CursorStore(Protocol):
-    """A log that also remembers how far each durable node has got."""
+    """A log that also remembers how far each durable node has got, and what it did."""
+
+    effects: EffectLedger
 
     def load_cursor(self, node: str) -> int | None:
         """Offset up to which ``node`` has finished everything, None if unknown."""

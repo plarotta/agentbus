@@ -110,6 +110,9 @@ def test_fake_bus_satisfies_protocol():
         async def topic_history(self, topic, n=10):
             return []
 
+        async def effect(self, fn, args, *, kind="write", key=None):
+            return None
+
     assert isinstance(FakeBus(), BusHandle)
 
 
