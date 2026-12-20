@@ -1,7 +1,7 @@
 //! Calls to Claude, with a spending limit.
 
 use std::env;
-use std::io::Read;
+use std::io::{Read, stdin};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -26,6 +26,8 @@ pub struct Claude {
     /// In dollars.
     limit: f64,
     spent: Mutex<Spent>,
+    /// How often the account was out of credit. Locked while someone tops it up.
+    top_ups: Mutex<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -39,6 +41,8 @@ pub struct Spent {
 enum Problem {
     /// Might work later, perhaps after this many seconds.
     Later(Option<u64>, String),
+    /// Works again once someone tops up the account.
+    NoCredit(String),
     /// The model answered, but not in a way that helps.
     Useless,
     Final(String),
@@ -63,6 +67,7 @@ impl Claude {
             prices: (read, written),
             limit,
             spent: Mutex::default(),
+            top_ups: Mutex::default(),
         })
     }
 
@@ -93,12 +98,17 @@ impl Claude {
             if spent >= self.limit {
                 return Err(format!("stopped at the spending limit of ${}", self.limit));
             }
+            let top_ups = *self.top_ups.lock().expect("nobody panics while waiting");
             let reply = self
                 .reply(&body)
                 .and_then(|text| serde_json::from_str(&text).map_err(|_| Problem::Useless));
             match reply {
                 Ok(answer) => return Ok(Some(answer)),
                 Err(Problem::Final(why)) => return Err(why),
+                Err(Problem::NoCredit(why)) => {
+                    self.wait_for_credit(top_ups, why)?;
+                    attempt = 0;
+                }
                 Err(Problem::Useless) if useless == 1 => return Ok(None),
                 Err(Problem::Useless) => useless += 1,
                 Err(Problem::Later(_, why)) if attempt == ATTEMPTS => {
@@ -111,6 +121,23 @@ impl Claude {
                 }
             }
         }
+    }
+
+    /// Wait until someone tops up the account, so that the run isn't lost. Asks once for
+    /// all the calls that fail at the same time.
+    fn wait_for_credit(&self, seen: u32, why: String) -> Result<(), String> {
+        let mut top_ups = self.top_ups.lock().expect("nobody panics while waiting");
+        if *top_ups == seen {
+            eprintln!(
+                "\nOut of credit. Add some in the Claude Console, then press Enter to go on."
+            );
+            // There is nobody to ask at the end of the input.
+            if stdin().read_line(&mut String::new()).unwrap_or(0) == 0 {
+                return Err(why);
+            }
+            *top_ups += 1;
+        }
+        Ok(())
     }
 
     fn reply(&self, body: &Value) -> Result<String, Problem> {
@@ -129,6 +156,7 @@ impl Claude {
             let why = response.body_mut().read_to_string().unwrap_or_default();
             return Err(match status {
                 408 | 409 | 429 | 500.. => Problem::Later(wait, why),
+                _ if why.contains("credit balance is too low") => Problem::NoCredit(why),
                 _ => Problem::Final(format!("{status}: {why}")),
             });
         }

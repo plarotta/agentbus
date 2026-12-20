@@ -4,8 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::{Command, Output, Stdio};
 use std::{env, fs, process, thread};
 
 use serde_json::{Value, json};
@@ -50,7 +49,7 @@ fn think(request: &Value) -> Value {
     json!({"notes": notes, "messages": messages})
 }
 
-fn answer(mut connection: TcpStream, number: usize) -> std::io::Result<()> {
+fn answer(mut connection: TcpStream, number: usize, credit: usize) -> std::io::Result<()> {
     let mut reader = BufReader::new(connection.try_clone()?);
     let mut length = 0;
     loop {
@@ -66,6 +65,11 @@ fn answer(mut connection: TcpStream, number: usize) -> std::io::Result<()> {
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
 
+    // Someone tops it up a little later.
+    if (credit..credit + 20).contains(&number) {
+        let why = "Your credit balance is too low to access the Anthropic API.";
+        return write!(connection, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n{why}");
+    }
     if number % 50 == 7 {
         return write!(
             connection,
@@ -92,33 +96,36 @@ fn answer(mut connection: TcpStream, number: usize) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Run the program in an empty folder, with a pretend Claude.
-fn run(name: &str, arguments: &[&str]) -> (Output, PathBuf) {
+/// Run the program in an empty folder, with a pretend Claude whose credit lasts for this
+/// many calls, and press Enter this often.
+fn run(name: &str, arguments: &[&str], credit: usize, enters: usize) -> (Output, PathBuf) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
     thread::spawn(move || {
-        for connection in listener.incoming() {
-            let number = COUNT.fetch_add(1, Ordering::Relaxed);
-            thread::spawn(move || answer(connection.unwrap(), number));
+        for (number, connection) in listener.incoming().enumerate() {
+            thread::spawn(move || answer(connection.unwrap(), number, credit));
         }
     });
     let folder = env::temp_dir().join(format!("live-outbreak-{name}-{}", process::id()));
     fs::create_dir_all(&folder).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_live-outbreak"))
+    let mut program = Command::new(env!("CARGO_BIN_EXE_live-outbreak"))
         .args(arguments)
         .current_dir(&folder)
         .env("ANTHROPIC_API_KEY", "test")
         .env("ANTHROPIC_BASE_URL", address)
         .env_remove("MODEL")
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    (output, folder)
+    program.stdin.take().unwrap().write_all("\n".repeat(enters).as_bytes()).unwrap();
+    (program.wait_with_output().unwrap(), folder)
 }
 
 #[test]
 fn compares_the_three_ways_to_fix_it() {
-    let (output, folder) = run("full", &[]);
+    let (output, folder) = run("full", &[], usize::MAX - 20, 0);
     let printed = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success(), "{printed}{}", String::from_utf8_lossy(&output.stderr));
     let row = |label: &str| -> Vec<&str> {
@@ -150,8 +157,26 @@ fn compares_the_three_ways_to_fix_it() {
 
 #[test]
 fn stops_at_the_spending_limit() {
-    let (output, folder) = run("limit", &["--limit", "0.001"]);
+    let (output, folder) = run("limit", &["--limit", "0.001"], usize::MAX - 20, 0);
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success() && error.contains("the spending limit of $0.001"), "{error}");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn waits_for_credit() {
+    // Runs out while the news spreads. The first Enter comes before the credit does.
+    let (output, folder) = run("credit", &[], 100, 20);
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success() && printed.contains("to 50 of 50 assistants"), "{error}");
+    // Twenty calls failed, but those that fail together are one question.
+    let questions = error.matches("press Enter").count();
+    assert!((2..20).contains(&questions), "{questions}");
+    fs::remove_dir_all(folder).unwrap();
+
+    let (output, folder) = run("no-credit", &[], 100, 0);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success() && error.contains("balance is too low"), "{error}");
     fs::remove_dir_all(folder).unwrap();
 }
