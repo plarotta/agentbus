@@ -38,9 +38,18 @@ class NodeQueue(asyncio.Queue[Message]):
         self.in_memory = 0
         self._disk: sqlite3.Connection | None = None
         self._store_failed = False
+        self._to_front = False
 
     def full(self) -> bool:
         return False
+
+    def put_front(self, msg: Message) -> None:
+        """Add a message ahead of all others."""
+        self._to_front = True
+        try:
+            self.put_nowait(msg)
+        finally:
+            self._to_front = False
 
     def drop_oldest(self, topic: str) -> Message | None:
         """Remove and return the oldest waiting message from ``topic``, if any."""
@@ -51,6 +60,10 @@ class NodeQueue(asyncio.Queue[Message]):
         return None
 
     def _put(self, item: Message) -> None:
+        if self._to_front:  # about to be taken, so not worth storing
+            self._queue.appendleft(item)
+            self.in_memory += 1
+            return
         if 0 < self.maxsize <= self.in_memory:
             try:
                 self._queue.append(self._store(item))

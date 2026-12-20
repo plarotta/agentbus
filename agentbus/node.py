@@ -1,10 +1,14 @@
 import asyncio
 import enum
+import heapq
 import logging
 from abc import ABC
 from collections.abc import Callable
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
+from pydantic import BaseModel
+
+from agentbus.agents import AgentQueues
 from agentbus.effects import EffectKind
 from agentbus.message import Message
 from agentbus.node_queue import NodeQueue
@@ -62,6 +66,10 @@ class BusHandle(Protocol):
         """Run ``fn(**args)`` so that handling this message again won't repeat it."""
         ...
 
+    def state(self) -> Any:
+        """The state of the agent this message is for. Changes are saved if the handler succeeds."""
+        ...
+
 
 class Node(ABC):
     """Abstract base class for all AgentBus nodes.
@@ -95,6 +103,9 @@ class Node(ABC):
     # Needs a durable log (SqliteLog). Delivery is at-least-once, so on_message
     # must tolerate seeing a message twice.
     durable: ClassVar[bool] = False
+    # What each agent remembers between messages, if the node defines agent_id().
+    # Every field needs a default. Needs a SqliteLog.
+    agent_state: ClassVar[type[BaseModel] | None] = None
 
     @property
     def logger(self) -> logging.Logger:
@@ -104,6 +115,14 @@ class Node(ABC):
         current correlation ID by the bus.
         """
         return logging.getLogger(f"agentbus.node.{self.name}")
+
+    def agent_id(self, msg: Message) -> str | None:
+        """Say which agent a message is for, to make this node many agents in one.
+
+        Messages with the same id are handled one at a time and in order. Others
+        run in parallel, up to ``concurrency``. None means no agent in particular.
+        """
+        return None
 
     async def on_init(self, bus: BusHandle) -> None:
         """Called once before the node begins receiving messages."""
@@ -137,13 +156,31 @@ class NodeHandle:
         self.queue = NodeQueue(maxsize=queue_size)
         self.max_in_flight = 1 if node.concurrency_mode == "serial" else max(1, node.concurrency)
         self.semaphore = asyncio.Semaphore(self.max_in_flight)
-        # Log offsets being handled right now, and the highest one taken so far.
-        self.in_flight: set[int] = set()
-        self.last_offset: int = 0
+        # Log offsets taken but not finished, and the highest one taken so far.
+        self._in_flight: set[int] = set()
+        self._oldest: list[int] = []  # heap; may hold finished offsets below the top
+        self._last_offset: int = 0
+        self.saved_cursor: int | None = None
         # Held messages queued to run again. They are older than the cursor.
         self.resumed: set[int] = set()
+        self.has_agents = type(node).agent_id is not Node.agent_id
+        self.agents = AgentQueues(queue_size)
         # Per-node metrics (updated by the bus during spin)
         self.messages_received: int = 0
         self.messages_published: int = 0
         self.errors: int = 0
         self.error_breaker = CircuitBreaker(name=f"node:{node.name}", max_failures=max_errors)
+
+    def take(self, offset: int) -> None:
+        """A message left the queue. Queues deliver in offset order."""
+        if offset not in self._in_flight:
+            self._in_flight.add(offset)
+            heapq.heappush(self._oldest, offset)
+            self._last_offset = max(self._last_offset, offset)
+
+    def finish(self, offset: int) -> int:
+        """Returns the offset up to which everything is finished."""
+        self._in_flight.discard(offset)
+        while self._oldest and self._oldest[0] not in self._in_flight:
+            heapq.heappop(self._oldest)
+        return self._oldest[0] - 1 if self._oldest else self._last_offset

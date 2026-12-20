@@ -51,7 +51,8 @@ If a `"write"` raises, or the process stops before it returns, nobody can know
 whether it happened. AgentBus then:
 
 1. raises `InDoubt` in the handler, if the action is asked for again;
-2. holds the message and carries on with the next one;
+2. holds the message and carries on with the next one (for
+   [agents by ID](agents.md), with the next one for another agent);
 3. publishes a `held` event to `/system/lifecycle` and logs a warning.
 
 Check what really happened, then settle it:
@@ -99,6 +100,6 @@ for that key, whichever message or node asks.
 ## How this is tested
 
 [`tests/crash`](https://github.com/plarotta/agentbus/tree/main/tests/crash) kills a
-two-node payment job at every point where it saves or acts, restarts it, and
-counts the charges. It drives the program from outside, so it can test an
+payment job at every point where it saves or acts, restarts it, and checks the
+charges, the receipts and what each agent remembers. It drives the program from outside, so it can test an
 implementation in any language.

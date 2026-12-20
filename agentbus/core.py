@@ -27,6 +27,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Protocol, runtime_checkable
 
+from agentbus.agents import AgentStore
 from agentbus.contracts import TOPIC_SCHEMAS, schema_for
 from agentbus.effects import EffectLedger
 from agentbus.errors import TopicSchemaError
@@ -165,12 +166,17 @@ class CursorStore(Protocol):
     """A log that also remembers how far each durable node has got, and what it did."""
 
     effects: EffectLedger
+    agents: AgentStore
 
     def load_cursor(self, node: str) -> int | None:
         """Offset up to which ``node`` has finished everything, None if unknown."""
         ...
 
     def save_cursor(self, node: str, offset: int) -> None: ...
+
+    def find_reply(self, topic: str, correlation_id: str) -> Message | None:
+        """The message on ``topic`` with this correlation id, if it was published."""
+        ...
 
 
 class InMemoryLog:

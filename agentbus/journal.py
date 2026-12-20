@@ -24,6 +24,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from agentbus.agents import AgentStore
 from agentbus.contracts import TOPIC_SCHEMAS, Envelope
 from agentbus.effects import EffectLedger
 from agentbus.errors import TopicSchemaError
@@ -47,6 +48,8 @@ CREATE TABLE IF NOT EXISTS journal (
     trace_id       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_journal_topic ON journal(topic);
+CREATE INDEX IF NOT EXISTS idx_journal_reply ON journal(correlation_id)
+    WHERE correlation_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS cursors (
     node           TEXT PRIMARY KEY,
     offset         INTEGER NOT NULL
@@ -88,6 +91,7 @@ class SqliteLog:
             self._conn.execute("ALTER TABLE journal ADD COLUMN trace_id TEXT")
         self._conn.commit()
         self.effects = EffectLedger(self._conn)
+        self.agents = AgentStore(self._conn)
 
     def append(self, msg: Message) -> Message:
         cur = self._conn.execute(
@@ -164,6 +168,7 @@ class SqliteLog:
             "AND offset NOT IN (SELECT offset FROM held)",
             (before_offset,),
         )
+        self._conn.execute("DELETE FROM finished WHERE offset < ?", (before_offset,))
         self._conn.commit()
         while self.tail and self.tail[0].offset is not None and self.tail[0].offset < before_offset:
             self.tail.popleft()
@@ -176,6 +181,13 @@ class SqliteLog:
     def save_cursor(self, node: str, offset: int) -> None:
         self._conn.execute("INSERT OR REPLACE INTO cursors VALUES (?, ?)", (node, offset))
         self._conn.commit()
+
+    def find_reply(self, topic: str, correlation_id: str) -> Message | None:
+        row = self._conn.execute(
+            "SELECT offset FROM journal WHERE correlation_id = ? AND topic = ? LIMIT 1",
+            (correlation_id, topic),
+        ).fetchone()
+        return next(self.read(from_offset=row[0] - 1, limit=1), None) if row else None
 
     def close(self) -> None:
         self._conn.close()

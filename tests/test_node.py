@@ -113,6 +113,9 @@ def test_fake_bus_satisfies_protocol():
         async def effect(self, fn, args, *, kind="write", key=None):
             return None
 
+        def state(self):
+            return None
+
     assert isinstance(FakeBus(), BusHandle)
 
 
